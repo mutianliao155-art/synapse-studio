@@ -1,10 +1,14 @@
 """Adapters receive a detached task snapshot only, never the ledger or user key."""
 import json
+import os
+import subprocess
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
 MAX_RESULT_BYTES = 262144
+MAX_CLI_TIMEOUT = 600
+SHELL_META = set("&|><^%!\r\n\x00")
 
 
 def normalize_result(raw, *, task, actor, require_dispatch_id=False):
@@ -68,6 +72,117 @@ def normalize_result(raw, *, task, actor, require_dispatch_id=False):
         next_step=next_step,
         artifacts=[a.strip() for a in artifacts],
     )
+
+
+def _validate_cli_entry(spec):
+    if not isinstance(spec, dict):
+        raise ValueError("CLI allowlist entry must be an object")
+    argv = spec.get("argv")
+    if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x or "\x00" in x for x in argv):
+        raise ValueError("CLI allowlist argv must be a non-empty list of strings")
+    exe = argv[0]
+    if exe.startswith("\\\\") or not Path(exe).is_absolute() or not Path(exe).is_file():
+        raise ValueError("CLI executable must be an existing local absolute file")
+    if exe.lower().endswith((".cmd", ".bat")) and any(SHELL_META.intersection(arg) for arg in argv):
+        raise ValueError("shell metacharacters are forbidden in .cmd/.bat allowlist args")
+    timeout = spec.get("timeout", 60)
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 0 < timeout <= MAX_CLI_TIMEOUT:
+        raise ValueError("CLI timeout must be between 0 and 600 seconds")
+    cwd = spec.get("cwd")
+    if cwd is not None:
+        if not isinstance(cwd, str) or cwd.startswith("\\\\") or ".." in Path(cwd).parts or not Path(cwd).is_dir():
+            raise ValueError("CLI cwd must be an existing local directory")
+    return dict(argv=list(argv), timeout=float(timeout), cwd=cwd)
+
+
+class SubprocessRunner:
+    """Controlled external CLI runner: explicit per-agent allowlist, shell=False, stdin JSON, timeout abort."""
+    def __init__(self, allowlist):
+        if not isinstance(allowlist, dict) or not allowlist:
+            raise ValueError("non-empty CLI allowlist required")
+        self.allowlist = {}
+        for name, spec in allowlist.items():
+            if not isinstance(name, str) or not name.strip() or name.strip() == "*":
+                raise ValueError("CLI allowlist requires explicit agent names")
+            self.allowlist[name] = _validate_cli_entry(spec)
+
+    def __call__(self, payload_json):
+        envelope = json.loads(payload_json)
+        actor = envelope.get("coordinator")
+        if actor not in self.allowlist:
+            raise PermissionError(f"CLI command not allowlisted for {actor}")
+        entry = self.allowlist[actor]
+        env = dict(os.environ)
+        env["SYNAPSE_TASK_ID"] = str(envelope.get("id", ""))
+        env["SYNAPSE_DISPATCH_ID"] = str(envelope.get("dispatch_id", ""))
+        try:
+            proc = subprocess.run(
+                entry["argv"],
+                input=payload_json,
+                text=True,
+                capture_output=True,
+                shell=False,
+                timeout=entry["timeout"],
+                cwd=entry["cwd"],
+                env=env,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            return dict(
+                status="timeout",
+                auto_result=dict(
+                    task_id=envelope.get("id"),
+                    dispatch_id=envelope.get("dispatch_id"),
+                    actor=actor,
+                    outcome="failed",
+                    done=f"CLI 执行超时（{entry['timeout']:g}s），已中止进程",
+                    next_step="核对外部 CLI 状态后再决定是否重新授权",
+                ),
+            )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            detail = f"CLI 退出码 {proc.returncode}" + (f"：{err_tail}" if err_tail else "")
+            return dict(
+                status="failed",
+                returncode=proc.returncode,
+                auto_result=dict(
+                    task_id=envelope.get("id"),
+                    dispatch_id=envelope.get("dispatch_id"),
+                    actor=actor,
+                    outcome="failed",
+                    done=detail,
+                    next_step="排查外部 CLI 报错后再决定是否重新授权",
+                ),
+            )
+        raw_out = (proc.stdout or "").strip()
+        if len(raw_out.encode("utf-8")) > MAX_RESULT_BYTES or not raw_out:
+            return dict(
+                status="invalid_output",
+                auto_result=dict(
+                    task_id=envelope.get("id"),
+                    dispatch_id=envelope.get("dispatch_id"),
+                    actor=actor,
+                    outcome="failed",
+                    done="CLI 输出为空或超过大小限制，无法自动回收",
+                    next_step="检查外部 CLI 标准输出协议后再重新授权",
+                ),
+            )
+        try:
+            parsed = json.loads(raw_out)
+        except json.JSONDecodeError:
+            return dict(
+                status="invalid_output",
+                auto_result=dict(
+                    task_id=envelope.get("id"),
+                    dispatch_id=envelope.get("dispatch_id"),
+                    actor=actor,
+                    outcome="failed",
+                    done="CLI 输出不是合法 JSON，无法自动回收",
+                    next_step="检查外部 CLI 输出格式后再重新授权",
+                ),
+            )
+        return dict(status="completed", returncode=0, auto_result=parsed)
 
 
 class Adapter(Protocol):
@@ -157,15 +272,29 @@ class Dispatcher:
         envelope = task.copy()
         envelope["dispatch_id"] = dispatch_id
         try:
-            return adapter.send(envelope)
+            res = adapter.send(envelope)
         except Exception:
             # The adapter may already have produced side effects. Never retry automatically.
             self.relay.change(task_id, actor, "pause", progress=task["progress"],
                               done=task["done"] or "尚无已确认成果",
                               next_step="核对适配器回执后再授权")
             raise
+        if isinstance(res, dict) and "auto_result" in res:
+            try:
+                collected = self.collect(task_id, actor, res["auto_result"],
+                                         require_dispatch_id=True, user_key=user_key)
+                return dict(status="collected", adapter=res.get("adapter", "cli"), **collected["receipt"])
+            except Exception as exc:
+                self.relay.change(task_id, actor, "pause", progress=task["progress"],
+                                  done=f"CLI 回执校验失败：{exc}",
+                                  next_step="核对外部 CLI 输出协议后再重新授权")
+                return dict(status="failed", adapter=res.get("adapter", "cli"),
+                            dispatch_id=dispatch_id, outcome="failed",
+                            progress=task["progress"], error=str(exc))
+        return res
 
-    def collect(self, task_id, actor, result=None, *, result_path=None, user_key=None):
+    def collect(self, task_id, actor, result=None, *, result_path=None,
+                require_dispatch_id=False, user_key=None):
         if user_key is not self.relay._key:
             raise PermissionError("explicit collection confirmation required")
         task = self.relay.resume(resume_id=task_id)
@@ -176,7 +305,6 @@ class Dispatcher:
         if task["state"] != "running":
             raise ValueError("task is not running")
         adapter = self.resolve(actor)
-        require_dispatch_id = False
         if result is None:
             if isinstance(adapter, File):
                 result = adapter.read_result(task.get("active_dispatch"), path=result_path)

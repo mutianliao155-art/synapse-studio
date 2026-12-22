@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from adapters import Dispatcher, Mock, Manual, File, CLI
+from adapters import Dispatcher, Mock, Manual, File, CLI, SubprocessRunner
 from registry import Registry, Agent
 from relay import Relay
 
@@ -122,7 +122,7 @@ class Station:
                    agents=[asdict(a) for a in reg._items.values()]))
         return root
 
-    def __init__(self, root, user_key, *, inspect_only=False, expected_id=None):
+    def __init__(self, root, user_key, *, inspect_only=False, expected_id=None, cli_allowlist=None):
         location = Path(root).absolute()
         self.root = location.resolve(strict=True)
         if location.is_symlink() or getattr(location, "is_junction", lambda: False)():
@@ -148,7 +148,16 @@ class Station:
                 self.reader = sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)
                 return
             self.relay = Relay(self.registry, user_key, db)
-            self.dispatcher = Dispatcher(self.relay, dict(mock=Mock(), manual=Manual(), cli=CLI(),
+            cli_runner = None
+            if cli_allowlist is None:
+                allow_file = self.root / "config/cli_allowlist.private.json"
+                if allow_file.exists():
+                    if allow_file.is_symlink() or allow_file.resolve() != allow_file or allow_file.stat().st_nlink > 1:
+                        raise ValueError("redirected cli allowlist")
+                    cli_allowlist = read(allow_file)
+            if cli_allowlist is not None:
+                cli_runner = SubprocessRunner(cli_allowlist)
+            self.dispatcher = Dispatcher(self.relay, dict(mock=Mock(), manual=Manual(), cli=CLI(cli_runner),
                                          file=File(self.root / "data/deliveries")))
             self._reset_execution()
         except BaseException:
