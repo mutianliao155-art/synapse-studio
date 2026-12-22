@@ -8,7 +8,12 @@ from uuid import uuid4
 
 MAX_RESULT_BYTES = 262144
 MAX_CLI_TIMEOUT = 600
-SHELL_META = set("&|><^%!\r\n\x00")
+SHELL_META = set('&|><^%!"\r\n\x00')
+BASE_ENV_KEYS = (
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH",
+    "LANG", "LC_ALL", "LC_CTYPE", "PYTHONUTF8",
+)
 
 
 def normalize_result(raw, *, task, actor, require_dispatch_id=False):
@@ -92,11 +97,14 @@ def _validate_cli_entry(spec):
     if cwd is not None:
         if not isinstance(cwd, str) or cwd.startswith("\\\\") or ".." in Path(cwd).parts or not Path(cwd).is_dir():
             raise ValueError("CLI cwd must be an existing local directory")
-    return dict(argv=list(argv), timeout=float(timeout), cwd=cwd)
+    env_pass = spec.get("env_passthrough", [])
+    if not isinstance(env_pass, list) or any(not isinstance(k, str) or not k.strip() for k in env_pass):
+        raise ValueError("CLI env_passthrough must be a list of environment variable names")
+    return dict(argv=list(argv), timeout=float(timeout), cwd=cwd, env_passthrough=list(env_pass))
 
 
 class SubprocessRunner:
-    """Controlled external CLI runner: explicit per-agent allowlist, shell=False, stdin JSON, timeout abort."""
+    """Controlled external CLI runner: explicit per-agent allowlist, shell=False, minimal env, stdin JSON, timeout abort."""
     def __init__(self, allowlist):
         if not isinstance(allowlist, dict) or not allowlist:
             raise ValueError("non-empty CLI allowlist required")
@@ -106,15 +114,19 @@ class SubprocessRunner:
                 raise ValueError("CLI allowlist requires explicit agent names")
             self.allowlist[name] = _validate_cli_entry(spec)
 
+    def _build_env(self, entry, envelope):
+        env = {k: os.environ[k] for k in (*BASE_ENV_KEYS, *entry.get("env_passthrough", ())) if k in os.environ}
+        env["SYNAPSE_TASK_ID"] = str(envelope.get("id", ""))
+        env["SYNAPSE_DISPATCH_ID"] = str(envelope.get("dispatch_id", ""))
+        return env
+
     def __call__(self, payload_json):
         envelope = json.loads(payload_json)
         actor = envelope.get("coordinator")
         if actor not in self.allowlist:
             raise PermissionError(f"CLI command not allowlisted for {actor}")
         entry = self.allowlist[actor]
-        env = dict(os.environ)
-        env["SYNAPSE_TASK_ID"] = str(envelope.get("id", ""))
-        env["SYNAPSE_DISPATCH_ID"] = str(envelope.get("dispatch_id", ""))
+        env = self._build_env(entry, envelope)
         try:
             proc = subprocess.run(
                 entry["argv"],

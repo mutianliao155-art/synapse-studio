@@ -4,10 +4,13 @@ from discovery import discover
 import json
 import secrets
 import tempfile
+import threading
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from uuid import uuid4
 
+from adapters import CLI
 from station import Station, Agent, PROFILES, write_json, read
 
 HERE = Path(__file__).resolve().parent
@@ -39,6 +42,7 @@ class Studio:
         self.s = self.tmp = None
         self.version = 0
         self.quit = False
+        self._lock = threading.RLock()
 
     def close(self):
         if self.s:
@@ -111,67 +115,125 @@ class Studio:
         self.s,self.tmp = station,tmp
 
     def state(self):
-        data = dict(warning=self.warning, version=self.version, recent=self.recent, home=str(self.home),
-                    demo=bool(self.tmp), profiles=["minimal","personal","office"])
-        if self.s:
-            s = self.s
-            tasks = [json.loads(row[0]) for row in s.relay.db.execute(
-                "SELECT body FROM relay_tasks ORDER BY rowid DESC")]
-            data.update(root=str(s.root),identity=s.registry.identity,tasks=tasks,
-                        agents=s.registry.profile()["agents"])
-        return data
+        with self._lock:
+            data = dict(warning=self.warning, version=self.version, recent=self.recent, home=str(self.home),
+                        demo=bool(self.tmp), profiles=["minimal","personal","office"])
+            if self.s:
+                s = self.s
+                tasks = [json.loads(row[0]) for row in s.relay.db.execute(
+                    "SELECT body FROM relay_tasks ORDER BY rowid DESC")]
+                data.update(root=str(s.root),identity=s.registry.identity,tasks=tasks,
+                            agents=s.registry.profile()["agents"])
+            return data
+
+    def _dispatch_cli_async(self, station, task_id, actor, adapter):
+        dispatch_id = uuid4().hex
+        task = station.relay.change(task_id, actor, "start", dispatch_id=dispatch_id)
+        envelope = task.copy()
+        envelope["dispatch_id"] = dispatch_id
+
+        def worker():
+            try:
+                res = adapter.send(envelope)
+            except Exception as exc:
+                with self._lock:
+                    if self.s is not station or station.registry.closed:
+                        return
+                    cur = station.relay.resume(resume_id=task_id)
+                    if cur.get("state") == "running" and cur.get("active_dispatch") == dispatch_id:
+                        station.relay.change(
+                            task_id, actor, "pause",
+                            progress=cur["progress"],
+                            done=f"CLI 派发异常：{exc}",
+                            next_step="核对外部 CLI 状态后再重新授权",
+                        )
+                        self.version += 1
+                return
+            with self._lock:
+                if self.s is not station or station.registry.closed:
+                    return
+                cur = station.relay.resume(resume_id=task_id)
+                if cur.get("state") != "running" or cur.get("active_dispatch") != dispatch_id:
+                    return
+                if isinstance(res, dict) and "auto_result" in res:
+                    try:
+                        station.dispatcher.collect(
+                            task_id, actor, res["auto_result"],
+                            require_dispatch_id=True, user_key=self.key,
+                        )
+                    except Exception as exc:
+                        station.relay.change(
+                            task_id, actor, "pause",
+                            progress=cur["progress"],
+                            done=f"CLI 回执校验失败：{exc}",
+                            next_step="核对外部 CLI 输出协议后再重新授权",
+                        )
+                    self.version += 1
+
+        threading.Thread(target=worker, daemon=True).start()
+        return dict(status="dispatched_async", adapter="cli", dispatch_id=dispatch_id)
 
     def run(self,d):
-        action = d["action"]
-        if action == "view":
-            return self.state()
-        if d["version"] != self.version:
-            raise ValueError("工作站已变化，请刷新页面后重试")
-        if action == "scan":
-            return {"report":discover()}
-        self.version += 1
-        result = {}
-        if action == "quit":
-            self.quit = True
-        elif action in ("create","open","recent","restore","demo"):
-            self.switch(action,d)
-        else:
-            s = self.s
-            reg,r = s.registry,s.relay
-            if action in ("export","backup"):
-                result["output"] = str(getattr(s,action)())
-            elif action == "add":
-                reg.add(Agent(d["name"].strip(),d["adapter"],d["roles"],d["capabilities"]))
-            elif action == "edit":
-                if any(t["coordinator"] == d["name"] and t["state"] in ("authorized","running")
-                       for t in self.state()["tasks"]) and reg._items[d["name"]].adapter != d["adapter"]:
-                    raise ValueError("先暂停任务，再更换适配器")
-                reg.edit(Agent(d["name"],d["adapter"],d["roles"],d["capabilities"],d["state"]))
-            elif action == "remove":
-                reg.remove(d["name"])
-            elif action == "submit":
-                task = r.submit(d["actor"],d["project"],d["title"])
-                if "id" not in task:
-                    result["candidates"] = task["candidates"]
-                else:
-                    result["selected"] = task["id"]
+        with self._lock:
+            action = d["action"]
+            if action == "view":
+                return self.state()
+            if d["version"] != self.version:
+                raise ValueError("工作站已变化，请刷新页面后重试")
+            if action == "scan":
+                return {"report":discover()}
+            result = {}
+            if action == "quit":
+                self.quit = True
+            elif action in ("create","open","recent","restore","demo"):
+                self.switch(action,d)
             else:
-                i = d["id"]
-                task = r.resume(resume_id=i)
-                actor = task["coordinator"]
-                result["selected"] = i
-                if action == "dispatch":
-                    result["receipt"] = s.dispatcher.dispatch(i,actor,user_key=self.key)
-                elif action == "collect":
-                    collected = s.dispatcher.collect(
-                        i, actor, d.get("result"), result_path=d.get("result_path"), user_key=self.key)
-                    result["receipt"] = collected["receipt"]
-                elif action in ("authorize","review","merge","pause","deliver","handoff","recover"):
-                    r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
-                             ("reason","target","progress","done","next_step") if k in d})
+                s = self.s
+                reg,r = s.registry,s.relay
+                if action in ("export","backup"):
+                    result["output"] = str(getattr(s,action)())
+                elif action == "add":
+                    reg.add(Agent(d["name"].strip(),d["adapter"],d["roles"],d["capabilities"]))
+                elif action == "edit":
+                    if any(t["coordinator"] == d["name"] and t["state"] in ("authorized","running")
+                           for t in self.state()["tasks"]) and reg._items[d["name"]].adapter != d["adapter"]:
+                        raise ValueError("先暂停任务，再更换适配器")
+                    reg.edit(Agent(d["name"],d["adapter"],d["roles"],d["capabilities"],d["state"]))
+                elif action == "remove":
+                    reg.remove(d["name"])
+                elif action == "submit":
+                    task = r.submit(d["actor"],d["project"],d["title"])
+                    if "id" not in task:
+                        result["candidates"] = task["candidates"]
+                    else:
+                        result["selected"] = task["id"]
                 else:
-                    raise ValueError("未知操作")
-        return dict(self.state(),**result)
+                    i = d["id"]
+                    task = r.resume(resume_id=i)
+                    actor = task["coordinator"]
+                    result["selected"] = i
+                    if action == "dispatch":
+                        adapter = s.dispatcher.resolve(actor)
+                        if isinstance(adapter, CLI) and adapter.runner is not None:
+                            result["receipt"] = self._dispatch_cli_async(s, i, actor, adapter)
+                        else:
+                            try:
+                                result["receipt"] = s.dispatcher.dispatch(i,actor,user_key=self.key)
+                            except Exception:
+                                if r.resume(resume_id=i).get("state") != task["state"]:
+                                    self.version += 1
+                                raise
+                    elif action == "collect":
+                        collected = s.dispatcher.collect(
+                            i, actor, d.get("result"), result_path=d.get("result_path"), user_key=self.key)
+                        result["receipt"] = collected["receipt"]
+                    elif action in ("authorize","review","merge","pause","deliver","handoff","recover"):
+                        r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
+                                 ("reason","target","progress","done","next_step") if k in d})
+                    else:
+                        raise ValueError("未知操作")
+            self.version += 1
+            return dict(self.state(),**result)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -211,8 +273,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send(json.dumps(result).encode(),"application/json")
 
 
-class Server(HTTPServer):
+class Server(ThreadingHTTPServer):
     allow_reuse_address = False
+    daemon_threads = True
 
     def get_request(self):
         sock,addr = super().get_request()
@@ -234,6 +297,7 @@ if __name__ == "__main__":
         if not args.headless:
             webbrowser.open(url)
         try:
+            server.timeout = 0.25
             while not server.app.quit:
                 server.handle_request()
         except KeyboardInterrupt:

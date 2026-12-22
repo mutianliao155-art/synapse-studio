@@ -20,7 +20,7 @@ class Relay:
         if not self.members or any(not x.strip() for x in self.members) or user_key is None:
             raise ValueError("members and user key required")
         self._key = user_key
-        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.execute("""CREATE TABLE IF NOT EXISTS relay_tasks(
             id TEXT PRIMARY KEY, project TEXT, title_key TEXT, body TEXT,
             UNIQUE(project,title_key))""")

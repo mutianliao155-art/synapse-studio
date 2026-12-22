@@ -87,9 +87,15 @@ def run_cli(argv=None, env=None):
                     tasks=[{k: t[k] for k in ("id", "project", "title", "coordinator", "state", "progress", "next_step")} for t in tasks],
                 )
             if args.cmd == "status":
-                hit = next((t for t in tasks if t["id"] == args.task_id), None)
-                if hit is None:
+                raw = args.task_id.strip().lower()
+                hits = [t for t in tasks if t["id"].lower() == raw]
+                if not hits and raw:
+                    hits = [t for t in tasks if t["id"].lower().startswith(raw)]
+                if len(hits) == 0:
                     raise KeyError(args.task_id)
+                if len(hits) > 1:
+                    raise ValueError(f"ambiguous task id prefix: {args.task_id}")
+                hit = hits[0]
                 return dict(station_id=st.registry.identity, task=hit, brief=_brief(hit))
             hits = _match_tasks(tasks, args.query, project=args.project)
             if len(hits) == 1:

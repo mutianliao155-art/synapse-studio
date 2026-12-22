@@ -132,10 +132,12 @@ class Station:
         db = self.root / "data/tasks.sqlite"
         if not self.config.is_file() or not db.is_file():
             raise FileNotFoundError("incomplete station")
-        self.lock = sqlite3.connect(self.root / "data/lock.sqlite", timeout=0)
+        self.lock = None
         self.relay = None
         try:
-            self.lock.execute("BEGIN IMMEDIATE")
+            if not inspect_only:
+                self.lock = sqlite3.connect(self.root / "data/lock.sqlite", timeout=0, check_same_thread=False)
+                self.lock.execute("BEGIN IMMEDIATE")
             body = read(self.config)
             if body["version"] != 1:
                 raise ValueError("unsupported station version")
@@ -145,7 +147,7 @@ class Station:
             with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as src:
                 verify(src, self.registry.identity)
             if inspect_only:
-                self.reader = sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)
+                self.reader = sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, check_same_thread=False)
                 return
             self.relay = Relay(self.registry, user_key, db)
             cli_runner = None
@@ -220,7 +222,8 @@ class Station:
             self.relay.close()
         if hasattr(self, "reader"):
             self.reader.close()
-        self.lock.close()
+        if self.lock is not None:
+            self.lock.close()
 
     def __enter__(self):
         return self

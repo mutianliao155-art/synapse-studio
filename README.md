@@ -1,8 +1,8 @@
-# Synapse Studio · 协同工坊（v0.1.0）
+# Synapse Studio · 协同工坊（v0.1.1）
 
 **中文说明** | [English](README.en.md)
 
-轻量、离线优先、零第三方运行时依赖的多 AI Agent 协同工作台。用纯 Python 3.10+ 标准库与 SQLite 提供任务账本、断点交接、受控派发、结果回收与跨入口接力能力。
+轻量、离线优先、零第三方运行时依赖的多 Agent 任务账本与受控派发工作台。用纯 Python 3.10+ 标准库与 SQLite 提供任务状态机、断点交接、受控派发、结果回收与跨入口接力能力（不直接调用 LLM，不自动执行 Git 合并）。
 
 ## 快速开始
 
@@ -37,7 +37,8 @@
      python -B -E -S -X utf8 cli.py --station "工作站目录" handoff <task_id> --from A --to B --reason "交接原因"
      python -B -E -S -X utf8 cli.py --station "工作站目录" recover <task_id> --to B --reason "离线恢复" --confirm
      ```
-   - `list`、`status`、`resume` 严格以只读模式打开账本，绝不修改任务状态或自动建单。
+   - `list`、`status`（支持唯一前缀）、`resume` 严格以只读模式打开账本（跳过 `lock.sqlite` 写锁），**即使 Studio 正开着工作站也能并发查询**，绝不修改任务状态或自动建单。
+   - 写命令（`handoff`、`recover`）需要独占写锁，请先退出 Studio 后执行。
 
 ## 开发与验收
 

@@ -1,8 +1,8 @@
-# Synapse Studio (v0.1.0)
+# Synapse Studio (v0.1.1)
 
 [中文说明](README.md) | **English**
 
-A lightweight, local-first, zero-dependency multi-AI Agent collaboration workbench. Built purely on the Python 3.10+ standard library and SQLite, it provides a durable task ledger, checkpoint handoffs, controlled dispatch, verified result collection, and a cross-entry relay CLI.
+A lightweight, local-first, zero-dependency multi-Agent task ledger and controlled dispatch workbench. Built purely on the Python 3.10+ standard library and SQLite, it provides a durable state machine, checkpoint handoffs, controlled dispatch, verified result collection, and a cross-entry relay CLI (does not call LLMs directly or run `git merge`).
 
 ## Quick Start
 
@@ -41,7 +41,8 @@ A lightweight, local-first, zero-dependency multi-AI Agent collaboration workben
      python -B -E -S -X utf8 cli.py --station "station-dir" handoff <task_id> --from A --to B --reason "handoff reason"
      python -B -E -S -X utf8 cli.py --station "station-dir" recover <task_id> --to B --reason "offline recovery" --confirm
      ```
-   - `list`, `status`, and `resume` open the ledger strictly read-only and never mutate state or auto-create tasks.
+   - `list`, `status` (supports unique ID prefix), and `resume` open the ledger strictly read-only without acquiring `lock.sqlite`, so they **work concurrently even while Studio is open**.
+   - Mutating commands (`handoff`, `recover`) require the exclusive write lock; close Studio before running them.
 
 ## Testing & Verification
 
