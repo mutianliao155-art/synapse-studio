@@ -163,6 +163,7 @@ class Station:
                 t = json.loads(raw)
                 if t["state"] in ("authorized","running"):
                     t["state"] = "paused"
+                    t["active_dispatch"] = None
                     t["next_step"] = "重启后核对执行情况，再授权。" + t["next_step"]
                     db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), i))
 

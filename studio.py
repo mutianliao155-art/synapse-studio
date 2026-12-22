@@ -162,6 +162,10 @@ class Studio:
                 result["selected"] = i
                 if action == "dispatch":
                     result["receipt"] = s.dispatcher.dispatch(i,actor,user_key=self.key)
+                elif action == "collect":
+                    collected = s.dispatcher.collect(
+                        i, actor, d.get("result"), result_path=d.get("result_path"), user_key=self.key)
+                    result["receipt"] = collected["receipt"]
                 elif action in ("authorize","review","merge","pause","deliver","handoff","recover"):
                     r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
                              ("reason","target","progress","done","next_step") if k in d})

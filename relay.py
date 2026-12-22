@@ -61,7 +61,7 @@ class Relay:
         return json.loads(row[0])
 
     def change(self, task_id, actor, action, *, target=None, reason="", progress=None,
-               done="", next_step="", user_key=None):
+               done="", next_step="", user_key=None, dispatch_id=None):
         """Serialize transitions. Authorization is modeled by the trusted offline driver."""
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -75,6 +75,7 @@ class Relay:
                 actor = t["coordinator"]
                 if t["state"] in ("running", "awaiting_user"):
                     t["state"] = "paused"
+                t["active_dispatch"] = None
                 action = "handoff"
             elif actor not in self.members or actor != t["coordinator"]:
                 raise PermissionError("current coordinator required")
@@ -87,20 +88,21 @@ class Relay:
                     raise ValueError("invalid handoff")
                 t["coordinator_history"].append({"from": actor, "to": target, "reason": reason,
                                                 "time": datetime.now(timezone.utc).isoformat()})
-                t.update(coordinator=target, state="pending")
+                t.update(coordinator=target, state="pending", active_dispatch=None)
             elif action == "review" and state in ("pending","paused","authorized") and t["progress"] == 100:
                 t["state"] = "awaiting_user"
             elif action == "authorize" and state in ("pending", "paused") and t["progress"] < 100:
                 t["state"] = "authorized"
             elif action == "start" and state == "authorized" and t["progress"] < 100:
                 t["state"] = "running"
+                t["active_dispatch"] = dispatch_id
             elif action in ("pause", "deliver") and state == "running":
                 if type(progress) is not int or not t["progress"] <= progress <= 100 or not done.strip():
                     raise ValueError("invalid checkpoint")
                 if (action == "deliver") != (progress == 100) or (action == "pause" and not next_step.strip()):
                     raise ValueError("invalid next step")
                 t["checkpoints"].append(dict(actor=actor, progress=progress, done=done, next_step=next_step))
-                t.update(progress=progress, done=done, next_step=next_step,
+                t.update(progress=progress, done=done, next_step=next_step, active_dispatch=None,
                          state="paused" if action == "pause" else "awaiting_user")
             elif action == "merge" and state == "awaiting_user":
                 t["state"] = "merged"

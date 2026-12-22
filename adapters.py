@@ -1,8 +1,73 @@
 """Adapters receive a detached task snapshot only, never the ledger or user key."""
 import json
 from pathlib import Path
-from uuid import uuid4
 from typing import Protocol
+from uuid import uuid4
+
+MAX_RESULT_BYTES = 262144
+
+
+def normalize_result(raw, *, task, actor, require_dispatch_id=False):
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, dict):
+        raise ValueError("result must be a JSON object")
+    if "task_id" in raw and raw["task_id"] != task["id"]:
+        raise ValueError("mismatched task_id")
+    if "actor" in raw and raw["actor"] != actor:
+        raise ValueError("mismatched actor")
+    expected_dispatch = task.get("active_dispatch")
+    given_dispatch = raw.get("dispatch_id")
+    if expected_dispatch:
+        if require_dispatch_id and not given_dispatch:
+            raise ValueError("dispatch_id required")
+        if given_dispatch is not None and given_dispatch != expected_dispatch:
+            raise ValueError("stale or mismatched dispatch_id")
+    outcome = raw.get("outcome")
+    if outcome not in ("pause", "deliver", "failed"):
+        raise ValueError("outcome must be pause, deliver, or failed")
+    done = raw.get("done", "")
+    next_step = raw.get("next_step", "")
+    if not isinstance(done, str) or not isinstance(next_step, str):
+        raise ValueError("done and next_step must be strings")
+    done, next_step = done.strip(), next_step.strip()
+    if "\x00" in done or "\x00" in next_step or len(done) > 4000 or len(next_step) > 1000:
+        raise ValueError("invalid text field")
+    if not done:
+        raise ValueError("done summary required")
+    cur = task["progress"]
+    progress = raw.get("progress")
+    if outcome == "deliver":
+        progress = 100 if progress is None else progress
+        if type(progress) is not int or progress != 100:
+            raise ValueError("deliver requires progress=100")
+        if next_step:
+            raise ValueError("deliver must not have next_step")
+    elif outcome == "pause":
+        if type(progress) is not int or not cur <= progress < 100:
+            raise ValueError("invalid pause progress")
+        if not next_step:
+            raise ValueError("pause requires next_step")
+    else:  # failed
+        progress = cur if progress is None else progress
+        if type(progress) is not int or not cur <= progress < 100:
+            raise ValueError("invalid failed progress")
+        if not next_step:
+            next_step = "核对失败原因后再决定是否重新授权"
+    artifacts = raw.get("artifacts", [])
+    if not isinstance(artifacts, list) or len(artifacts) > 50 or any(
+            not isinstance(a, str) or not a.strip() or "\x00" in a for a in artifacts):
+        raise ValueError("invalid artifacts")
+    return dict(
+        task_id=task["id"],
+        dispatch_id=expected_dispatch,
+        actor=actor,
+        outcome=outcome,
+        progress=progress,
+        done=done,
+        next_step=next_step,
+        artifacts=[a.strip() for a in artifacts],
+    )
 
 
 class Adapter(Protocol):
@@ -11,24 +76,46 @@ class Adapter(Protocol):
 
 class Mock:
     def send(self, task):
-        return dict(status="simulated", id=task["id"], agent=task["coordinator"])
+        return dict(status="simulated", adapter="mock", id=task["id"],
+                    agent=task["coordinator"], dispatch_id=task.get("dispatch_id"))
 
 
 class Manual:
     def send(self, task):
-        return dict(status="waiting_manual", text=json.dumps(task, ensure_ascii=False, indent=2))
+        return dict(status="waiting_manual", adapter="manual",
+                    dispatch_id=task.get("dispatch_id"),
+                    text=json.dumps(task, ensure_ascii=False, indent=2))
 
 
 class File:
     def __init__(self, outbox):
         self.outbox = Path(outbox)
 
+    def result_file(self, dispatch_id):
+        if not dispatch_id or not isinstance(dispatch_id, str) or not dispatch_id.isalnum():
+            raise ValueError("invalid dispatch_id")
+        return self.outbox / (dispatch_id + ".result.json")
+
+    def read_result(self, dispatch_id=None, path=None):
+        root = self.outbox.resolve(strict=True)
+        target = Path(path) if path is not None else self.result_file(dispatch_id)
+        if target.is_symlink():
+            raise ValueError("result path cannot be a symlink")
+        resolved = target.resolve(strict=True)
+        if resolved.parent != root or not resolved.is_file():
+            raise ValueError("result file must reside directly in deliveries directory")
+        if resolved.stat().st_nlink > 1 or resolved.stat().st_size > MAX_RESULT_BYTES:
+            raise ValueError("invalid result file")
+        return json.loads(resolved.read_text(encoding="utf-8-sig"))
+
     def send(self, task):
         self.outbox.mkdir(parents=True, exist_ok=True)
-        path = self.outbox / (uuid4().hex + ".json")
+        dispatch_id = task.get("dispatch_id") or uuid4().hex
+        path = self.outbox / (dispatch_id + ".task.json")
         with path.open("x", encoding="utf8") as f:
-            json.dump(task, f, ensure_ascii=False)
-        return dict(status="exported", path=str(path))
+            json.dump(task, f, ensure_ascii=False, indent=2)
+        return dict(status="exported", adapter="file", dispatch_id=dispatch_id,
+                    path=str(path), result_path=str(self.outbox / (dispatch_id + ".result.json")))
 
 
 class CLI:
@@ -39,7 +126,10 @@ class CLI:
     def send(self, task):
         if self.runner is None:
             raise PermissionError("CLI runner not configured")
-        return self.runner(json.dumps(task, ensure_ascii=False))
+        res = self.runner(json.dumps(task, ensure_ascii=False))
+        if isinstance(res, dict):
+            return dict(adapter="cli", dispatch_id=task.get("dispatch_id"), **res)
+        return res
 
 
 class Dispatcher:
@@ -62,12 +152,42 @@ class Dispatcher:
         adapter = self.resolve(actor)
         if user_key is not self.relay._key:
             raise PermissionError("explicit dispatch confirmation required")
-        task = self.relay.change(task_id, actor, "start")
+        dispatch_id = uuid4().hex
+        task = self.relay.change(task_id, actor, "start", dispatch_id=dispatch_id)
+        envelope = task.copy()
+        envelope["dispatch_id"] = dispatch_id
         try:
-            return adapter.send(task.copy())
+            return adapter.send(envelope)
         except Exception:
             # The adapter may already have produced side effects. Never retry automatically.
             self.relay.change(task_id, actor, "pause", progress=task["progress"],
                               done=task["done"] or "尚无已确认成果",
                               next_step="核对适配器回执后再授权")
             raise
+
+    def collect(self, task_id, actor, result=None, *, result_path=None, user_key=None):
+        if user_key is not self.relay._key:
+            raise PermissionError("explicit collection confirmation required")
+        task = self.relay.resume(resume_id=task_id)
+        if "id" not in task:
+            raise KeyError(task_id)
+        if task["coordinator"] != actor:
+            raise PermissionError("current coordinator required")
+        if task["state"] != "running":
+            raise ValueError("task is not running")
+        adapter = self.resolve(actor)
+        require_dispatch_id = False
+        if result is None:
+            if isinstance(adapter, File):
+                result = adapter.read_result(task.get("active_dispatch"), path=result_path)
+                require_dispatch_id = True
+            else:
+                raise ValueError("result payload required")
+        receipt = normalize_result(result, task=task, actor=actor,
+                                   require_dispatch_id=require_dispatch_id)
+        action = "deliver" if receipt["outcome"] == "deliver" else "pause"
+        updated = self.relay.change(task_id, actor, action,
+                                    progress=receipt["progress"],
+                                    done=receipt["done"],
+                                    next_step=receipt["next_step"])
+        return dict(task=updated, receipt=receipt)
