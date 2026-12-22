@@ -315,8 +315,27 @@ class Dispatcher:
         self.relay = relay
         self.adapters = dict(adapters)
         self.allowed_roots = list(allowed_roots) if allowed_roots else None
+        self._live_lock = threading.RLock()
+        self._live_tasks = {}
         for name in relay.members.candidates():
             self.resolve(name)
+
+    def is_task_live(self, task_id) -> bool:
+        with self._live_lock:
+            return task_id in self._live_tasks
+
+    def acquire_live(self, task_id):
+        token = object()
+        with self._live_lock:
+            if task_id in self._live_tasks:
+                raise ValueError("该任务正在执行中，请勿重复派发")
+            self._live_tasks[task_id] = token
+            return token
+
+    def release_live(self, task_id, token) -> None:
+        with self._live_lock:
+            if self._live_tasks.get(task_id) is token:
+                self._live_tasks.pop(task_id, None)
 
     def resolve(self, name):
         member = self.relay.members.active(name)
@@ -324,7 +343,11 @@ class Dispatcher:
             raise ValueError("unregistered adapter")
         return self.adapters[member.adapter]
 
-    def prepare_dispatch(self, task_id, actor, *, capability=None, user_key=None):
+    def prepare_dispatch(self, task_id, actor, *, capability=None, user_key=None, live_token=None):
+        with self._live_lock:
+            cur = self._live_tasks.get(task_id)
+            if cur is not None and cur is not live_token:
+                raise ValueError("该任务正在执行中，请勿重复派发")
         member = self.relay.members.active(actor)
         if capability is not None and capability not in member.capabilities:
             raise PermissionError("unsupported capability")
@@ -353,18 +376,22 @@ class Dispatcher:
         return res
 
     def dispatch(self, task_id, actor, *, capability=None, user_key=None):
-        adapter, task, dispatch_id, envelope = self.prepare_dispatch(
-            task_id, actor, capability=capability, user_key=user_key
-        )
+        live_token = self.acquire_live(task_id)
         try:
-            res = adapter.send(envelope)
-        except Exception:
-            # The adapter may already have produced side effects. Never retry automatically.
-            self.relay.change(task_id, actor, "pause", progress=task["progress"],
-                              done=task["done"] or "尚无已确认成果",
-                              next_step="核对适配器回执后再授权")
-            raise
-        return self.finalize_dispatch(task_id, actor, task, dispatch_id, res, user_key=user_key)
+            adapter, task, dispatch_id, envelope = self.prepare_dispatch(
+                task_id, actor, capability=capability, user_key=user_key, live_token=live_token
+            )
+            try:
+                res = adapter.send(envelope)
+            except Exception:
+                # The adapter may already have produced side effects. Never retry automatically.
+                self.relay.change(task_id, actor, "pause", progress=task["progress"],
+                                  done=task["done"] or "尚无已确认成果",
+                                  next_step="核对适配器回执后再授权")
+                raise
+            return self.finalize_dispatch(task_id, actor, task, dispatch_id, res, user_key=user_key)
+        finally:
+            self.release_live(task_id, live_token)
 
     def collect(self, task_id, actor, result=None, *, result_path=None,
                 require_dispatch_id=False, user_key=None):

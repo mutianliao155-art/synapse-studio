@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.4 (2026-12-22)
+
+### Fixed (Dispatcher-Level Live Task Mutual Exclusion & Acceptance-Contract Reconciliation)
+- **Unified Dispatcher-level live task mutex across all entries (`adapters.py`, `scheduler.py`, `studio.py`)**: Added thread-safe `is_task_live()`, `acquire_live()`, and `release_live()` on `Dispatcher` and enforced them across `Dispatcher.dispatch()`, `Dispatcher.prepare_dispatch()`, `DagDispatcher.start_parent()`, `DagDispatcher._schedule_ready_locked()` / `_run_subtask()`, and `Studio._dispatch_cli_async()`. Merged `Studio._dispatch_cli_async()` into a single `with self._lock:` critical section, eliminating the inter-lock race window and preventing concurrent double-execution across direct `Dispatcher`, `Studio`, and `DagDispatcher` entries.
+- **Legacy ledger acceptance-contract reconciliation (`relay.py`)**: Persisted `plan_acceptance` on newly materialized subtasks and tightened `approve_plan()` + `_subtasks_match_plan()` to verify both `plan_sha256` and expected acceptance text (including legacy subtasks without `plan_acceptance`), rejecting plans whose acceptance criteria were mutated after materialization.
+- **Tests**: Added `test_v034.py` covering cross-entry `Dispatcher` vs `DagDispatcher` mutual exclusion, single-lock `_dispatch_cli_async()` concurrency, and acceptance-only legacy ledger mismatch detection.
+
 ## v0.3.3 (2026-12-22)
 
 ### Fixed (Transactional Concurrency, Cross-Entry Worker Mutual Exclusion & Polling Robustness)

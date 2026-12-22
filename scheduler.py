@@ -47,10 +47,9 @@ class DagDispatcher:
             if old is not None and any(t.is_alive() for t in old["workers"].values()):
                 raise ValueError("该计划仍有旧子任务线程未退出，请等待退出后再启动")
             subs = self.station.relay.get_subtasks(parent_id)
-            if self._is_task_live is not None:
-                for sub in subs:
-                    if self._is_task_live(sub["id"]):
-                        raise ValueError("该计划仍有后台子任务线程未退出，请等待退出后再启动")
+            for sub in subs:
+                if (self._is_task_live is not None and self._is_task_live(sub["id"])) or self.station.dispatcher.is_task_live(sub["id"]):
+                    raise ValueError("该计划仍有后台子任务线程未退出，请等待退出后再启动")
             # Reclaim any orphaned running CLI/Mock subtasks and late-paused subtasks before scheduling
             reclaim_ids = []
             for sub in subs:
@@ -101,9 +100,18 @@ class DagDispatcher:
             if sub is None:
                 break
             sub_id = sub["id"]
+            try:
+                live_token = self.station.dispatcher.acquire_live(sub_id)
+            except Exception as exc:
+                self._pause_subtask_if_running_locked(
+                    sub_id, sub["coordinator"], dispatch_id,
+                    f"子任务正在其他入口执行：{exc}", "等待旧执行退出后再恢复计划",
+                )
+                self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 并发冲突：{exc}", rec)
+                raise
             th = threading.Thread(
                 target=self._run_subtask,
-                args=(parent_id, sub_id, sub["coordinator"], dispatch_id, rec),
+                args=(parent_id, sub_id, sub["coordinator"], dispatch_id, rec, live_token),
                 daemon=True,
             )
             rec["workers"][sub_id] = th
@@ -111,6 +119,7 @@ class DagDispatcher:
             try:
                 th.start()
             except Exception as exc:
+                self.station.dispatcher.release_live(sub_id, live_token)
                 rec["workers"].pop(sub_id, None)
                 in_flight.discard(sub_id)
                 try:
@@ -174,7 +183,7 @@ class DagDispatcher:
         except Exception:
             pass
 
-    def _run_subtask(self, parent_id: str, sub_id: str, actor: str, dispatch_id: str, rec: dict) -> None:
+    def _run_subtask(self, parent_id: str, sub_id: str, actor: str, dispatch_id: str, rec: dict, live_token=None) -> None:
         me = threading.current_thread()
         try:
             with self._lock:
@@ -258,6 +267,8 @@ class DagDispatcher:
                         pass
                     self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 校验失败：{exc}", rec)
         finally:
+            if live_token is not None:
+                self.station.dispatcher.release_live(sub_id, live_token)
             with self._lock:
                 if rec["workers"].get(sub_id) is me:
                     rec["workers"].pop(sub_id, None)

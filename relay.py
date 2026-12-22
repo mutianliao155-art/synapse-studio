@@ -135,6 +135,11 @@ class Relay:
                 raise
 
     @staticmethod
+    def _expected_acceptance(st):
+        acc = st.get("acceptance")
+        return "；".join(acc.get("checks", [])) if isinstance(acc, dict) else str(acc or "").strip()
+
+    @staticmethod
     def _subtasks_match_plan(parent_id, existing, norm):
         expected = norm.get("subtasks") or []
         if len(existing) != len(expected):
@@ -158,6 +163,13 @@ class Relay:
             actual_deps = {id_to_key.get(dep) for dep in sub.get("depends_on", [])}
             if actual_deps != set(st.get("depends_on", [])):
                 return False
+            expected_acc = Relay._expected_acceptance(st)
+            if "plan_acceptance" in sub:
+                if sub.get("plan_acceptance") != expected_acc:
+                    return False
+            elif not sub.get("checkpoints") and sub.get("state") in ("pending", "authorized", "running"):
+                if sub.get("next_step", "") != expected_acc:
+                    return False
         return True
 
     @staticmethod
@@ -213,6 +225,8 @@ class Relay:
                     subs = self._get_subtasks_locked(parent_id)
                     if subs and t.get("plan"):
                         norm_cur = validate_plan(t["plan"], active_members=self.members)
+                        if t.get("plan_sha256") and t.get("plan_sha256") != canonical_plan_sha256(norm_cur):
+                            raise ValueError("existing subtasks do not match current plan; ledger reconciliation required")
                         if not self._subtasks_match_plan(parent_id, subs, norm_cur):
                             raise ValueError("existing subtasks do not match current plan; ledger reconciliation required")
                     self.db.commit()
@@ -225,8 +239,11 @@ class Relay:
                 if expected_sha256 is not None and actual_sha != expected_sha256:
                     raise ValueError("plan_sha256 mismatch")
                 existing = self._get_subtasks_locked(parent_id)
-                if existing and not self._subtasks_match_plan(parent_id, existing, norm):
-                    raise ValueError("existing subtasks do not match current plan; ledger reconciliation required")
+                if existing:
+                    if t.get("plan_sha256") and t.get("plan_sha256") != actual_sha:
+                        raise ValueError("existing subtasks do not match current plan; ledger reconciliation required")
+                    if not self._subtasks_match_plan(parent_id, existing, norm):
+                        raise ValueError("existing subtasks do not match current plan; ledger reconciliation required")
                 if not existing:
                     order = norm["topo_order"]
                     by_key = {st["key"]: st for st in norm["subtasks"]}
@@ -239,8 +256,7 @@ class Relay:
                         dep_ids = [key_to_id[d] for d in st.get("depends_on", [])]
                         sub_title = f"[{t['id'][:6]}:{k}] {st['title'].strip()}"
                         sub_name = normalized(sub_title)
-                        acc = st.get("acceptance")
-                        next_step = "；".join(acc.get("checks", [])) if isinstance(acc, dict) else str(acc or "").strip()
+                        next_step = self._expected_acceptance(st)
                         sub_task = dict(
                             id=sub_id,
                             project=t["project"],
@@ -250,6 +266,7 @@ class Relay:
                             progress=0,
                             done="",
                             next_step=next_step,
+                            plan_acceptance=next_step,
                             checkpoints=[],
                             coordinator_history=[],
                             evidence={"artifacts": [], "test_receipt": None},
