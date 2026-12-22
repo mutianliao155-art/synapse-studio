@@ -1,0 +1,135 @@
+"""Cross-entry relay CLI for any Agent: inspect, resume, handoff, and recover tasks cleanly."""
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from relay import CONTINUE, normalized
+from station import Station
+
+
+def _load_tasks(reader):
+    return [json.loads(row[0]) for row in reader.execute("SELECT body FROM relay_tasks ORDER BY rowid DESC")]
+
+
+def _match_tasks(tasks, query, project=None):
+    pool = [t for t in tasks if project is None or t["project"] == project]
+    raw = query.strip()
+    if re.fullmatch(r"[0-9a-f]{32}", raw, re.I):
+        return [t for t in pool if t["id"].lower() == raw.lower()]
+    norm = normalized(raw)
+    suffix = CONTINUE.sub("", norm).strip()
+    if re.fullmatch(r"[0-9a-f]{32}", suffix):
+        return [t for t in pool if t["id"].lower() == suffix.lower()]
+    if not suffix:
+        return []
+    return [t for t in pool if suffix in normalized(t["title"]) or suffix in normalized(t["project"]) or t["id"].startswith(suffix)]
+
+
+def _brief(task):
+    return (
+        f"[{task['id'][:8]}] {task['project']} · {task['title']} | "
+        f"协调者: {task['coordinator']} | 状态: {task['state']} ({task['progress']}%) | "
+        f"下一步: {task['next_step'] or '无'}"
+    )
+
+
+def run_cli(argv=None, env=None):
+    env = os.environ if env is None else env
+    p = argparse.ArgumentParser(description="Synapse Studio cross-entry relay CLI")
+    p.add_argument("--station", default=env.get("SYNAPSE_STATION_DIR", ""),
+                   help="Independent station directory (or set SYNAPSE_STATION_DIR)")
+    p.add_argument("--brief", action="store_true", help="Print compact human-readable summary")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="List tasks (read-only)")
+    p_list.add_argument("--project", default=None)
+    p_list.add_argument("--state", default=None)
+
+    p_status = sub.add_parser("status", help="Inspect one task by ID (read-only)")
+    p_status.add_argument("task_id")
+
+    p_resume = sub.add_parser("resume", help="Resolve one task from a phrase or ID without mutating (read-only)")
+    p_resume.add_argument("query")
+    p_resume.add_argument("--project", default=None)
+
+    p_handoff = sub.add_parser("handoff", help="Hand off coordinator to another active agent")
+    p_handoff.add_argument("task_id")
+    p_handoff.add_argument("--from", dest="actor", required=True)
+    p_handoff.add_argument("--to", dest="target", required=True)
+    p_handoff.add_argument("--reason", required=True)
+
+    p_recover = sub.add_parser("recover", help="User-confirmed recovery when coordinator is unavailable")
+    p_recover.add_argument("task_id")
+    p_recover.add_argument("--to", dest="target", required=True)
+    p_recover.add_argument("--reason", required=True)
+    p_recover.add_argument("--confirm", action="store_true", help="Explicit user confirmation required")
+
+    args = p.parse_args(argv)
+    if not args.station or not str(args.station).strip():
+        raise ValueError("station directory required (--station or SYNAPSE_STATION_DIR)")
+    root = Path(args.station)
+
+    if args.cmd in ("list", "status", "resume"):
+        with Station(root, object(), inspect_only=True) as st:
+            tasks = _load_tasks(st.reader)
+            if args.cmd == "list":
+                if args.project is not None:
+                    tasks = [t for t in tasks if t["project"] == args.project]
+                if args.state is not None:
+                    tasks = [t for t in tasks if t["state"] == args.state]
+                return dict(
+                    station_id=st.registry.identity,
+                    agents=st.registry.candidates(),
+                    count=len(tasks),
+                    tasks=[{k: t[k] for k in ("id", "project", "title", "coordinator", "state", "progress", "next_step")} for t in tasks],
+                )
+            if args.cmd == "status":
+                hit = next((t for t in tasks if t["id"] == args.task_id), None)
+                if hit is None:
+                    raise KeyError(args.task_id)
+                return dict(station_id=st.registry.identity, task=hit, brief=_brief(hit))
+            hits = _match_tasks(tasks, args.query, project=args.project)
+            if len(hits) == 1:
+                return dict(matched=True, station_id=st.registry.identity, task=hits[0], brief=_brief(hits[0]))
+            return dict(
+                matched=False,
+                station_id=st.registry.identity,
+                state="needs_clarification" if hits else "not_found",
+                candidates=[{k: t[k] for k in ("id", "project", "title", "coordinator", "state", "progress")} for t in hits],
+            )
+
+    key = object()
+    with Station(root, key) as st:
+        if args.cmd == "handoff":
+            updated = st.relay.change(args.task_id, args.actor, "handoff", target=args.target, reason=args.reason)
+            return dict(action="handoff", station_id=st.registry.identity, task=updated, brief=_brief(updated))
+        if not args.confirm:
+            raise PermissionError("explicit --confirm required for recovery")
+        updated = st.relay.change(args.task_id, None, "recover", target=args.target, reason=args.reason, user_key=key)
+        return dict(action="recover", station_id=st.registry.identity, task=updated, brief=_brief(updated))
+
+
+def main(argv=None):
+    try:
+        out = run_cli(argv)
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    if "--brief" in (sys.argv[1:] if argv is None else argv):
+        if "brief" in out:
+            print(out["brief"])
+        elif "tasks" in out:
+            for t in out["tasks"]:
+                print(_brief(t))
+        else:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

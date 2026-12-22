@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-FILES = ("discovery.py","discover.js","studio.py","station.py","registry.py","relay.py","adapters.py","index.html",
+FILES = ("cli.py","discovery.py","discover.js","studio.py","station.py","registry.py","relay.py","adapters.py","index.html",
          "logo.svg","studio.css","studio.js","Start.cmd","README.md",".gitignore")
 
 
