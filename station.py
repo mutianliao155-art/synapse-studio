@@ -136,7 +136,7 @@ class Station:
         self.lock = None
         self.relay = None
         try:
-            if not inspect_only:
+            if not inspect_only and not skip_reset:
                 self.lock = sqlite3.connect(self.root / "data/lock.sqlite", timeout=0, check_same_thread=False)
                 self.lock.execute("BEGIN IMMEDIATE")
             body = read(self.config)

@@ -134,8 +134,10 @@ function dagSvgOf(plan,children){
  const normDeps=new Map(),inDeg=new Map(),outs=new Map()
  for(const n of nodes){inDeg.set(n.key,0);outs.set(n.key,[])}
  for(const n of nodes){
+  if(!Array.isArray(n.deps))return ''
   const ds=[]
   for(const d of n.deps){
+   if(typeof d!=='string')return ''
    const dk=byKey.has(d)?d:(idToKey.get(d)||'')
    if(!dk||dk===n.key||!byKey.has(dk))return ''
    if(!ds.includes(dk)){ds.push(dk);outs.get(dk).push(n.key);inDeg.set(n.key,inDeg.get(n.key)+1)}

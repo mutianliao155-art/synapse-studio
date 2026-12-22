@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.1 (2026-12-23)
+
+### Fixed (MCP Online Concurrency, Stdio Resilience, Strict Schema Validation & SVG Dependency Guard)
+- **Allow concurrent MCP writes while Studio is online (`station.py`)**: When `skip_reset=True`, `Station.__init__()` no longer acquires the exclusive `lock.sqlite` session lock, relying on SQLite WAL + `busy_timeout=5000` + per-transaction `BEGIN IMMEDIATE` so MCP `append_discussion` and `submit_receipt` succeed seamlessly alongside an active Studio session.
+- **Stdio resilience against lone surrogates, deep JSON & oversized lines (`mcp_server.py`)**: Switched to streaming `readline(MAX_LINE_BYTES + 1)` with bounded discard for oversized lines (P2-2), caught `(json.JSONDecodeError, RecursionError, UnicodeError, ValueError)` during parse and request handling, and sanitized lone Unicode surrogates before JSON stdout writes so subsequent `ping` / RPC calls never die (P1-2).
+- **Strict JSON Schema type/range validation before ledger access (`mcp_server.py`)**: `_check_allowed_keys()` now validates `string`, `integer` (excluding `bool`), `boolean`, `array` items, `object`, `enum`, and `minimum`/`maximum`, rejecting `progress=null`, `artifacts=null`, and malformed types without mutating task state (P1-3).
+- **Graceful SVG DAG fallback for malformed dependency types (`studio.js`)**: `dagSvgOf()` now verifies `Array.isArray(n.deps)` and `typeof d === 'string'`, returning `''` cleanly instead of throwing and breaking the task detail modal (P2-1).
+- **Tests**: Added `test_v041.py` covering all 3 P1 and 2 P2 fixes from the `v0.4.0` independent audit.
+
 ## v0.4.0 (2026-12-22)
 
 ### Added (Built-in Zero-Dependency MCP Server & Lightweight SVG DAG Topology)

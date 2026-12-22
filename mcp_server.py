@@ -16,7 +16,7 @@ from station import Station
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.4.1"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",
@@ -154,6 +154,35 @@ def _sanitize_task_snapshot(task):
     }
 
 
+def _validate_value(key, val, spec):
+    expected = spec.get("type")
+    if expected == "string":
+        if not isinstance(val, str):
+            raise ValueError(f"argument '{key}' must be a string")
+    elif expected == "integer":
+        if type(val) is not int:
+            raise ValueError(f"argument '{key}' must be an integer")
+        if "minimum" in spec and val < spec["minimum"]:
+            raise ValueError(f"argument '{key}' must be >= {spec['minimum']}")
+        if "maximum" in spec and val > spec["maximum"]:
+            raise ValueError(f"argument '{key}' must be <= {spec['maximum']}")
+    elif expected == "boolean":
+        if type(val) is not bool:
+            raise ValueError(f"argument '{key}' must be a boolean")
+    elif expected == "object":
+        if not isinstance(val, dict):
+            raise ValueError(f"argument '{key}' must be an object")
+    elif expected == "array":
+        if not isinstance(val, list):
+            raise ValueError(f"argument '{key}' must be an array")
+        item_spec = spec.get("items")
+        if isinstance(item_spec, dict):
+            for idx, item in enumerate(val):
+                _validate_value(f"{key}[{idx}]", item, item_spec)
+    if "enum" in spec and val not in spec["enum"]:
+        raise ValueError(f"argument '{key}' must be one of {spec['enum']}")
+
+
 def _check_allowed_keys(args, schema):
     props = schema.get("properties") or {}
     extra = set(args) - set(props)
@@ -162,6 +191,10 @@ def _check_allowed_keys(args, schema):
     for req in schema.get("required") or ():
         if req not in args:
             raise ValueError(f"missing required argument: {req}")
+    for key, val in args.items():
+        spec = props.get(key)
+        if isinstance(spec, dict):
+            _validate_value(key, val, spec)
 
 
 def _call_tool(station_dir: Path, name: str, arguments: dict) -> dict:
@@ -368,29 +401,69 @@ def build_mcp_config(station_dir: str | Path, *, python_exe: str | None = None, 
     }
 
 
+def _strip_surrogates(val):
+    if isinstance(val, str):
+        return "".join(ch for ch in val if not (0xD800 <= ord(ch) <= 0xDFFF))
+    if isinstance(val, list):
+        return [_strip_surrogates(x) for x in val]
+    if isinstance(val, dict):
+        return {_strip_surrogates(k): _strip_surrogates(v) for k, v in val.items()}
+    return val
+
+
+def _write_json_line(out, obj) -> None:
+    safe_obj = _strip_surrogates(obj)
+    text = json.dumps(safe_obj, ensure_ascii=False) + "\n"
+    try:
+        out.write(text)
+    except UnicodeEncodeError:
+        out.write(json.dumps(safe_obj, ensure_ascii=True) + "\n")
+    out.flush()
+
+
+def _discard_rest_of_line(inp) -> None:
+    while True:
+        chunk = inp.readline(MAX_LINE_BYTES)
+        if not chunk or chunk.endswith("\n"):
+            break
+
+
 def serve_stdio(station_dir: Path, *, stdin=None, stdout=None) -> int:
     inp = stdin if stdin is not None else sys.stdin
     out = stdout if stdout is not None else sys.stdout
-    for raw_line in inp:
+    while True:
+        try:
+            raw_line = inp.readline(MAX_LINE_BYTES + 1)
+        except (UnicodeError, ValueError):
+            _write_json_line(out, _rpc_error(None, -32700, "Parse error: invalid UTF-8 input"))
+            continue
+        if not raw_line:
+            break
+        if len(raw_line) > MAX_LINE_BYTES or (
+            not raw_line.endswith("\n") and len(raw_line.encode("utf-8", errors="replace")) > MAX_LINE_BYTES
+        ):
+            if not raw_line.endswith("\n"):
+                _discard_rest_of_line(inp)
+            _write_json_line(out, _rpc_error(None, -32600, "Request exceeds size limit"))
+            continue
         if len(raw_line.encode("utf-8", errors="replace")) > MAX_LINE_BYTES:
-            resp = _rpc_error(None, -32600, "Request exceeds size limit")
-            out.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out.flush()
+            _write_json_line(out, _rpc_error(None, -32600, "Request exceeds size limit"))
             continue
         line = raw_line.strip()
         if not line:
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            resp = _rpc_error(None, -32700, f"Parse error: {exc.msg}")
-            out.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out.flush()
+        except (json.JSONDecodeError, RecursionError, UnicodeError, ValueError) as exc:
+            _write_json_line(out, _rpc_error(None, -32700, f"Parse error: {exc}"))
             continue
-        resp = handle_request(station_dir, msg)
+        try:
+            resp = handle_request(station_dir, msg)
+        except (RecursionError, UnicodeError, ValueError) as exc:
+            req_id = msg.get("id") if isinstance(msg, dict) else None
+            resp = _rpc_error(req_id, -32600, f"Invalid Request: {exc}")
         if resp is not None:
-            out.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out.flush()
+            _write_json_line(out, resp)
     return 0
 
 
