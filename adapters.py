@@ -320,13 +320,33 @@ class Dispatcher:
         for name in relay.members.candidates():
             self.resolve(name)
 
+    def _prune_stale_prepared_locked(self, task_id) -> None:
+        cur = self._live_tasks.get(task_id)
+        if isinstance(cur, tuple) and len(cur) == 2 and cur[0] == "prepared":
+            expected_dispatch = cur[1]
+            try:
+                t = self.relay.resume(resume_id=task_id)
+            except Exception:
+                return
+            if not isinstance(t, dict) or t.get("state") != "running" or t.get("active_dispatch") != expected_dispatch:
+                self._live_tasks.pop(task_id, None)
+
+    def _release_prepared(self, task_id, dispatch_id) -> None:
+        if not dispatch_id:
+            return
+        with self._live_lock:
+            if self._live_tasks.get(task_id) == ("prepared", dispatch_id):
+                self._live_tasks.pop(task_id, None)
+
     def is_task_live(self, task_id) -> bool:
         with self._live_lock:
+            self._prune_stale_prepared_locked(task_id)
             return task_id in self._live_tasks
 
     def acquire_live(self, task_id):
         token = object()
         with self._live_lock:
+            self._prune_stale_prepared_locked(task_id)
             if task_id in self._live_tasks:
                 raise ValueError("该任务正在执行中，请勿重复派发")
             self._live_tasks[task_id] = token
@@ -344,36 +364,49 @@ class Dispatcher:
         return self.adapters[member.adapter]
 
     def prepare_dispatch(self, task_id, actor, *, capability=None, user_key=None, live_token=None):
+        dispatch_id = uuid4().hex
+        auto_claim = None
         with self._live_lock:
+            self._prune_stale_prepared_locked(task_id)
             cur = self._live_tasks.get(task_id)
             if cur is not None and cur is not live_token:
                 raise ValueError("该任务正在执行中，请勿重复派发")
-        member = self.relay.members.active(actor)
-        if capability is not None and capability not in member.capabilities:
-            raise PermissionError("unsupported capability")
-        adapter = self.resolve(actor)
-        if user_key is not self.relay._key:
-            raise PermissionError("explicit dispatch confirmation required")
-        dispatch_id = uuid4().hex
-        task = self.relay.change(task_id, actor, "start", dispatch_id=dispatch_id)
+            if live_token is None:
+                auto_claim = ("prepared", dispatch_id)
+                self._live_tasks[task_id] = auto_claim
+        try:
+            member = self.relay.members.active(actor)
+            if capability is not None and capability not in member.capabilities:
+                raise PermissionError("unsupported capability")
+            adapter = self.resolve(actor)
+            if user_key is not self.relay._key:
+                raise PermissionError("explicit dispatch confirmation required")
+            task = self.relay.change(task_id, actor, "start", dispatch_id=dispatch_id)
+        except BaseException:
+            if auto_claim is not None:
+                self._release_prepared(task_id, dispatch_id)
+            raise
         envelope = task.copy()
         envelope["dispatch_id"] = dispatch_id
         return adapter, task, dispatch_id, envelope
 
     def finalize_dispatch(self, task_id, actor, task, dispatch_id, res, *, user_key=None):
-        if isinstance(res, dict) and "auto_result" in res:
-            try:
-                collected = self.collect(task_id, actor, res["auto_result"],
-                                         require_dispatch_id=True, user_key=user_key)
-                return dict(status="collected", adapter=res.get("adapter", "cli"), **collected["receipt"])
-            except Exception as exc:
-                self.relay.change(task_id, actor, "pause", progress=task["progress"],
-                                  done=f"CLI 回执校验失败：{exc}",
-                                  next_step="核对外部 CLI 输出协议后再重新授权")
-                return dict(status="failed", adapter=res.get("adapter", "cli"),
-                            dispatch_id=dispatch_id, outcome="failed",
-                            progress=task["progress"], error=str(exc))
-        return res
+        try:
+            if isinstance(res, dict) and "auto_result" in res:
+                try:
+                    collected = self.collect(task_id, actor, res["auto_result"],
+                                             require_dispatch_id=True, user_key=user_key)
+                    return dict(status="collected", adapter=res.get("adapter", "cli"), **collected["receipt"])
+                except Exception as exc:
+                    self.relay.change(task_id, actor, "pause", progress=task["progress"],
+                                      done=f"CLI 回执校验失败：{exc}",
+                                      next_step="核对外部 CLI 输出协议后再重新授权")
+                    return dict(status="failed", adapter=res.get("adapter", "cli"),
+                                dispatch_id=dispatch_id, outcome="failed",
+                                progress=task["progress"], error=str(exc))
+            return res
+        finally:
+            self._release_prepared(task_id, dispatch_id)
 
     def dispatch(self, task_id, actor, *, capability=None, user_key=None):
         live_token = self.acquire_live(task_id)
@@ -421,4 +454,5 @@ class Dispatcher:
                                     done=receipt["done"],
                                     next_step=receipt["next_step"],
                                     evidence=evidence)
+        self._release_prepared(task_id, task.get("active_dispatch"))
         return dict(task=updated, receipt=receipt)

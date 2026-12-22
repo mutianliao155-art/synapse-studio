@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.5 (2026-12-22)
+
+### Fixed (Bare `prepare_dispatch()` Live Claim Binding)
+- **Auto-bind live claim on bare `Dispatcher.prepare_dispatch()` (`adapters.py`)**: Direct callers invoking `prepare_dispatch()` without an external `live_token` now atomically register a `("prepared", dispatch_id)` live claim under `_live_lock` (rolled back on validation/start failure), released on `finalize_dispatch()` / `collect()` or automatically pruned if the ledger leaves `running` for that `dispatch_id`. Prevents `DagDispatcher.start_parent()` from reclaiming a running subtask started via bare `prepare_dispatch()` and eliminates dual execution.
+- **Tests**: Added `test_v035.py` covering bare `prepare_dispatch()` vs `DagDispatcher` mutual exclusion, rollback on failed `prepare_dispatch()`, and clean release on `finalize_dispatch()` / `collect()` / external pause.
+
 ## v0.3.4 (2026-12-22)
 
 ### Fixed (Dispatcher-Level Live Task Mutual Exclusion & Acceptance-Contract Reconciliation)
