@@ -1,5 +1,5 @@
 const $=s=>document.querySelector(s), main=$('main'), modal=$('dialog'), token=location.hash.slice(1)
-let s={}, page=0, timer, pollTimer, pollSeq=0, openDetailId=null, showArchived=false, busy=false
+let s={}, page=0, timer, pollTimer, pollSeq=0, pollInFlight=false, openDetailId=null, showArchived=false, busy=false
 const names=['工作概览','任务中心','Agent 管理','协作记录','工作站管理','备份与迁移']
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M5 3h14v18H5zM8 9h8M8 14h8','M16 21v-3a7 5 0 0 0-14 0v3M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4q7 4 0 7M18 14q5 1 4 7','M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v6l4 2','M2 4h20v13H2zM12 17v4M7 21h10','M4 10v11h16V10M2 4h20v6H2zM9 14h6']
 const states={pending:'待处理',authorized:'已授权',running:'执行中',paused:'已暂停',awaiting_user:'待确认',merged:'已完成',active:'可用',disabled:'停用',unavailable:'不可用'}
@@ -24,10 +24,12 @@ function syncPoll(){
  const hasAsync=Boolean(s.root&&((s.async_tasks||[]).some(id=>s.tasks?.some(t=>t.id===id&&t.state==='running'))||(s.dag_active||[]).length>0))
  if(hasAsync&&!pollTimer){
   pollTimer=setInterval(async()=>{
-   if(busy)return
-   const mySeq=++pollSeq
+   if(busy||pollInFlight)return
+   pollInFlight=true
+   const mySeq=pollSeq
+   const ctl=new AbortController(), abortTimer=setTimeout(()=>ctl.abort(),15000)
    try{
-    const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({action:'view',version:s.version})})
+    const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({action:'view',version:s.version}),signal:ctl.signal})
     if(!res.ok||mySeq!==pollSeq)return
     const r=await res.json()
     if(mySeq!==pollSeq)return
@@ -40,6 +42,7 @@ function syncPoll(){
      clearInterval(pollTimer);pollTimer=null
     }
    }catch(_){}
+   finally{clearTimeout(abortTimer);pollInFlight=false}
   },1000)
  }else if(!hasAsync&&pollTimer){
   clearInterval(pollTimer);pollTimer=null

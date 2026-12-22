@@ -1,4 +1,4 @@
-# Synapse Studio · 协同工坊（v0.3.2）
+# Synapse Studio · 协同工坊（v0.3.3）
 
 **中文说明** | [English](README.en.md)
 

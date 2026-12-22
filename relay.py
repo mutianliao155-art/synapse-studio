@@ -151,14 +151,29 @@ class Relay:
             expected_title = f"[{parent_id[:6]}:{k}] {st['title'].strip()}"
             if sub.get("title") != expected_title:
                 return False
-            if not sub.get("coordinator_history") and sub.get("coordinator") != st["assignee"]:
+            hist = sub.get("coordinator_history") or []
+            orig_assignee = hist[0].get("from") if hist else sub.get("coordinator")
+            if orig_assignee != st["assignee"]:
                 return False
             actual_deps = {id_to_key.get(dep) for dep in sub.get("depends_on", [])}
             if actual_deps != set(st.get("depends_on", [])):
                 return False
         return True
 
-    def reset_orphaned_subtasks(self, parent_id, sub_ids, *, user_key):
+    @staticmethod
+    def _effective_plan_limit(plan, override=None):
+        try:
+            plan_limit = max(1, min(int((plan or {}).get("max_concurrent", 2)), 4))
+        except (TypeError, ValueError):
+            plan_limit = 1
+        if override is None:
+            return plan_limit
+        try:
+            return max(1, min(plan_limit, int(override)))
+        except (TypeError, ValueError):
+            return 1
+
+    def reset_orphaned_subtasks(self, parent_id, sub_ids, *, user_key, include_paused=False):
         if user_key is not self._key:
             raise PermissionError("explicit user confirmation required")
         target_ids = set(sub_ids)
@@ -169,7 +184,9 @@ class Relay:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 for s in self._get_subtasks_locked(parent_id):
-                    if s["id"] in target_ids and s["state"] == "running" and s["progress"] < 100:
+                    if s["id"] not in target_ids or s["progress"] >= 100:
+                        continue
+                    if s["state"] == "running" or (include_paused and s["state"] == "paused"):
                         s["state"] = "pending"
                         s["active_dispatch"] = None
                         self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(s), s["id"]))
@@ -272,7 +289,7 @@ class Relay:
                 self.db.rollback()
                 raise
 
-    def claim_next_ready_subtask(self, parent_id, *, user_key):
+    def claim_next_ready_subtask(self, parent_id, *, user_key, max_concurrent=None):
         if user_key is not self._key:
             raise PermissionError("explicit user confirmation required")
         with self._lock:
@@ -283,6 +300,11 @@ class Relay:
                     self.db.commit()
                     return None, None
                 subs = self._get_subtasks_locked(parent_id)
+                eff_limit = self._effective_plan_limit(t.get("plan"), override=max_concurrent)
+                active_count = sum(1 for s in subs if s["state"] in ("authorized", "running"))
+                if active_count >= eff_limit:
+                    self.db.commit()
+                    return None, None
                 merged_ids = {s["id"] for s in subs if s["state"] == "merged"}
                 for s in subs:
                     if s["state"] == "pending" and all(dep in merged_ids for dep in s.get("depends_on", [])):
@@ -388,11 +410,7 @@ class Relay:
         for dep in sub.get("depends_on", []):
             if dep not in merged_ids:
                 raise ValueError("subtask dependencies not yet merged")
-        plan = parent.get("plan") or {}
-        try:
-            limit = max(1, min(int(plan.get("max_concurrent", 2)), 4))
-        except (TypeError, ValueError):
-            limit = 2
+        limit = self._effective_plan_limit(parent.get("plan"))
         active_count = sum(1 for s in subs if s["id"] != sub["id"] and s["state"] in ("authorized", "running"))
         if active_count >= limit:
             raise ValueError("parent plan max_concurrent limit reached")

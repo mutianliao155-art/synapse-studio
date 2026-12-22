@@ -131,7 +131,14 @@ class Studio:
             raise
         self.close()
         self.s, self.tmp = station, tmp
-        self.dag = DagDispatcher(station, self.key, lock=self._lock, on_change=self._bump_version)
+        self.dag = DagDispatcher(
+            station, self.key, lock=self._lock, on_change=self._bump_version,
+            is_task_live=self._is_live_worker,
+        )
+
+    def _is_live_worker(self, task_id):
+        live = self._live_workers.get(task_id)
+        return bool(live is not None and live["thread"].is_alive())
 
     def state(self):
         with self._lock:
@@ -162,16 +169,19 @@ class Studio:
             live["cancel"].set()
 
     def _dispatch_cli_async(self, station, task_id, actor, adapter):
-        live = self._live_workers.get(task_id)
-        if live is not None and live["thread"].is_alive():
-            live["cancel"].set()
-            raise ValueError("该任务的上一次后台 CLI 进程尚未退出，请等待旧进程退出后再重新派发")
-        adapter, task, dispatch_id, envelope = station.dispatcher.prepare_dispatch(
-            task_id, actor, user_key=self.key
-        )
-        cancel_event = threading.Event()
-        self._async_dispatches[task_id] = dispatch_id
-        worker_rec = {"dispatch_id": dispatch_id, "cancel": cancel_event, "thread": None}
+        with self._lock:
+            live = self._live_workers.get(task_id)
+            if live is not None and live["thread"].is_alive():
+                live["cancel"].set()
+                raise ValueError("该任务的上一次后台 CLI 进程尚未退出，请等待旧进程退出后再重新派发")
+            if self.dag is not None and self.dag.is_subtask_live(task_id):
+                raise ValueError("该子任务正在 DAG 调度线程中运行，请勿重复派发")
+            adapter, task, dispatch_id, envelope = station.dispatcher.prepare_dispatch(
+                task_id, actor, user_key=self.key
+            )
+            cancel_event = threading.Event()
+            self._async_dispatches[task_id] = dispatch_id
+            worker_rec = {"dispatch_id": dispatch_id, "cancel": cancel_event, "thread": None}
 
         def worker():
             try:
@@ -214,25 +224,26 @@ class Studio:
                     if self._live_workers.get(task_id) is worker_rec:
                         self._live_workers.pop(task_id, None)
 
-        thread = threading.Thread(target=worker, daemon=True)
-        worker_rec["thread"] = thread
-        self._live_workers[task_id] = worker_rec
-        try:
-            thread.start()
-        except Exception as exc:
-            self._clear_async(task_id, dispatch_id)
-            if self._live_workers.get(task_id) is worker_rec:
-                self._live_workers.pop(task_id, None)
+        with self._lock:
+            thread = threading.Thread(target=worker, daemon=True)
+            worker_rec["thread"] = thread
+            self._live_workers[task_id] = worker_rec
             try:
-                station.relay.change(
-                    task_id, actor, "pause",
-                    progress=task["progress"],
-                    done=f"后台线程启动失败：{exc}",
-                    next_step="核对适配器回执后再授权",
-                )
-            except Exception:
-                pass
-            raise
+                thread.start()
+            except Exception as exc:
+                self._clear_async(task_id, dispatch_id)
+                if self._live_workers.get(task_id) is worker_rec:
+                    self._live_workers.pop(task_id, None)
+                try:
+                    station.relay.change(
+                        task_id, actor, "pause",
+                        progress=task["progress"],
+                        done=f"后台线程启动失败：{exc}",
+                        next_step="核对适配器回执后再授权",
+                    )
+                except Exception:
+                    pass
+                raise
         return dict(
             status="dispatched_async",
             adapter="cli",

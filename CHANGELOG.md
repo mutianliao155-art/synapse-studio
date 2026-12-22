@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.3 (2026-12-22)
+
+### Fixed (Transactional Concurrency, Cross-Entry Worker Mutual Exclusion & Polling Robustness)
+- **Original assignee reconciliation across handoff history (`relay.py`)**: `_subtasks_match_plan()` now verifies the original planned assignee (`coordinator_history[0]["from"]` when handoffs exist, otherwise `coordinator`) against `st["assignee"]`, preventing mismatched plan approval on handed-off subtasks.
+- **Transactional concurrency gate shared across all entries (`relay.py`, `scheduler.py`)**: Extracted `_effective_plan_limit()` (fail-closed to `1` on invalid overrides) and enforced active `authorized + running` capacity inside `BEGIN IMMEDIATE` in both `claim_next_ready_subtask()` and `change(authorize/start)`.
+- **Late-exiting paused subtask recovery & cross-entry worker mutex (`scheduler.py`, `studio.py`, `relay.py`)**: `DagDispatcher` now accepts `is_task_live` wired to `Studio._live_workers` (and `Studio._dispatch_cli_async()` checks `dag.is_subtask_live()` under `self._lock`), blocking dual dispatch of the same subtask across entries; `start_parent()` explicitly reclaims both orphaned `running` CLI/Mock subtasks and late-exiting `paused` subtasks before scheduling.
+- **Roundtable tiny-budget tag-free cutoff & direct C1 ANSI stripping (`roundtable.py`)**: `format_discussion_context()` returns `""` when `max_bytes < len(header)` so no dangling `<peer_output_...>` tag ever appears, and strips `ANSI_ESCAPE` + `CTRL_CHARS` directly on `body`.
+- **UI poll starvation & hang prevention (`studio.js`)**: Added `pollInFlight` mutex with `AbortController` 15s timeout so slow responses never starve polling and hung requests never wedge `pollInFlight`.
+- **Tests**: Added `test_v033.py` covering all 4 P1 and 3 P2 regression scenarios.
+
 ## v0.3.2 (2026-12-22)
 
 ### Fixed (DAG Gate Unification, Legacy Ledger Reconciliation & Edge-Case Hardening)

@@ -5,12 +5,13 @@ from adapters import CLI, Mock
 
 
 class DagDispatcher:
-    def __init__(self, station, user_key, *, max_concurrent=2, lock=None, on_change=None):
+    def __init__(self, station, user_key, *, max_concurrent=2, lock=None, on_change=None, is_task_live=None):
         self.station = station
         self.user_key = user_key
         self.max_concurrent = max(1, min(int(max_concurrent), 4))
         self._lock = lock or threading.RLock()
         self._on_change = on_change
+        self._is_task_live = is_task_live
         self._parents = {}
 
     def _notify(self):
@@ -19,6 +20,14 @@ class DagDispatcher:
                 self._on_change()
             except Exception:
                 pass
+
+    def is_subtask_live(self, task_id: str) -> bool:
+        with self._lock:
+            for rec in self._parents.values():
+                th = rec["workers"].get(task_id)
+                if th is not None and th.is_alive():
+                    return True
+            return False
 
     def active_parents(self) -> list[str]:
         with self._lock:
@@ -37,18 +46,29 @@ class DagDispatcher:
             old = self._parents.get(parent_id)
             if old is not None and any(t.is_alive() for t in old["workers"].values()):
                 raise ValueError("该计划仍有旧子任务线程未退出，请等待退出后再启动")
-            # Reclaim any orphaned running CLI/Mock subtasks left without a live worker thread
-            orphan_ids = []
-            for sub in self.station.relay.get_subtasks(parent_id):
-                if sub["state"] == "running" and sub["progress"] < 100:
+            subs = self.station.relay.get_subtasks(parent_id)
+            if self._is_task_live is not None:
+                for sub in subs:
+                    if self._is_task_live(sub["id"]):
+                        raise ValueError("该计划仍有后台子任务线程未退出，请等待退出后再启动")
+            # Reclaim any orphaned running CLI/Mock subtasks and late-paused subtasks before scheduling
+            reclaim_ids = []
+            for sub in subs:
+                if sub["progress"] >= 100:
+                    continue
+                if sub["state"] == "paused":
+                    reclaim_ids.append(sub["id"])
+                elif sub["state"] == "running":
                     try:
                         ad = self.station.dispatcher.resolve(sub["coordinator"])
                     except Exception:
                         ad = None
                     if ad is None or isinstance(ad, (CLI, Mock)):
-                        orphan_ids.append(sub["id"])
-            if orphan_ids:
-                self.station.relay.reset_orphaned_subtasks(parent_id, orphan_ids, user_key=self.user_key)
+                        reclaim_ids.append(sub["id"])
+            if reclaim_ids:
+                self.station.relay.reset_orphaned_subtasks(
+                    parent_id, reclaim_ids, user_key=self.user_key, include_paused=True
+                )
             rec = {"cancel": threading.Event(), "paused": threading.Event(), "workers": {}}
             self._parents[parent_id] = rec
             self._schedule_ready_locked(parent_id)
@@ -75,7 +95,9 @@ class DagDispatcher:
         in_flight = set(rec["workers"]) | {s["id"] for s in subs if s["state"] == "running"}
 
         while len(in_flight) < limit:
-            sub, dispatch_id = self.station.relay.claim_next_ready_subtask(parent_id, user_key=self.user_key)
+            sub, dispatch_id = self.station.relay.claim_next_ready_subtask(
+                parent_id, user_key=self.user_key, max_concurrent=limit
+            )
             if sub is None:
                 break
             sub_id = sub["id"]
