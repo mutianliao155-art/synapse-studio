@@ -123,7 +123,7 @@ class Station:
                    agents=[asdict(a) for a in reg._items.values()]))
         return root
 
-    def __init__(self, root, user_key, *, inspect_only=False, expected_id=None, cli_allowlist=None):
+    def __init__(self, root, user_key, *, inspect_only=False, expected_id=None, cli_allowlist=None, skip_reset=False):
         location = Path(root).absolute()
         self.root = location.resolve(strict=True)
         if location.is_symlink() or getattr(location, "is_junction", lambda: False)():
@@ -166,7 +166,8 @@ class Station:
                 dict(mock=Mock(), manual=Manual(), cli=CLI(cli_runner), file=File(self.root / "data/deliveries")),
                 allowed_roots=[self.root],
             )
-            self._reset_execution()
+            if not skip_reset:
+                self._reset_execution()
         except BaseException:
             self.close()
             raise

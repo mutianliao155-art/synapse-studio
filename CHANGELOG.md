@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.0 (2026-12-22)
+
+### Added (Built-in Zero-Dependency MCP Server & Lightweight SVG DAG Topology)
+- **Built-in Stdio MCP Server (`mcp_server.py`, `cli.py`, `install.py`)**: Pure Python stdlib JSON-RPC 2.0 MCP server (`cli.py mcp-server`) plus `cli.py mcp-config` JSON snippet generator. Exposes exactly 6 safe tools (`list_tasks`, `get_task`, `get_discussion`, `get_subtasks`, `append_discussion`, `submit_receipt`). Human-approval gates (`approve_plan`, `authorize`, `merge`, `abort`, `pause_plan`, `recover`, `dispatch`, `set_plan`) remain strictly forbidden via MCP; `submit_receipt` enforces active `dispatch_id`, matching `actor`, artifact path bounds, and never auto-merges. Bundled in `install.py`.
+- **Lightweight SVG DAG Topology Graph (`studio.js`, `studio.css`)**: Pure inline SVG layered DAG view inside the「拆单计划与子任务」panel using Kahn topological layering. Renders status-colored nodes, directed Bézier edges, click-to-highlight connected edges and scroll-to-row focus, full XSS escaping, and graceful fallback when a plan is missing or contains invalid dependencies.
+- **Tests**: Added `test_v040.py` covering real Stdio MCP subprocess lifecycle, forbidden-tool rejection, receipt/discussion security negative controls, `mcp-config` validity, and SVG DAG asset/escaping hooks; extended `ui_checks.py` with live Chrome assertions for SVG DAG rendering, click highlighting, XSS escaping, and empty-plan hiding.
+
 ## v0.3.6 (2026-12-22)
 
 ### Fixed (Eliminate Preparation-Window Race on Bare `prepare_dispatch()`)

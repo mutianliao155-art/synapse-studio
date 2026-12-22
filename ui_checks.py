@@ -203,6 +203,44 @@ def check(root):
             assert collected["receipt"]["outcome"]=="deliver"
             p.locator("dialog .awaiting_user").wait_for()
             assert "文件回收通过" in p.inner_text("dialog")
+            # v0.4.0: Normal task must NOT render an empty SVG DAG container
+            assert p.locator("dialog .dag-svg").count() == 0
+            click("关闭")
+            # v0.4.0: Diamond SVG DAG topology rendering, click-highlight & XSS safety
+            p.locator("button", has_text="＋ 新建任务").last.click()
+            fill("project","DAG")
+            fill("title","拓扑验证")
+            p.select_option("dialog [name=actor]","A")
+            dag_parent_id=submit()["selected"]
+            dag_plan={
+                "summary":"diamond test",
+                "max_concurrent":2,
+                "subtasks":[
+                    {"key":"root","title":"<img src=x onerror=window.__xss=1>根任务","assignee":"A","depends_on":[]},
+                    {"key":"left","title":"左分支","assignee":"B","depends_on":["root"]},
+                    {"key":"right","title":"右分支","assignee":"A","depends_on":["root"]},
+                    {"key":"join","title":"汇合收口","assignee":"B","depends_on":["left","right"]},
+                ],
+            }
+            set_res=p.evaluate("""async ([tid, plan]) => {
+                const res = await fetch('/api', {
+                    method: 'POST',
+                    headers: {'X-Session': location.hash.slice(1)},
+                    body: JSON.stringify({action:'set_plan', id: tid, plan, version: s.version}),
+                });
+                return await res.json();
+            }""", [dag_parent_id, dag_plan])
+            assert set_res.get("tasks"), set_res
+            p.reload()
+            click("任务中心")
+            p.locator(".task",has_text="拓扑验证").first.click()
+            p.locator("dialog .dag-svg").wait_for()
+            assert p.locator("dialog .dag-node").count() == 4
+            assert p.locator("dialog .dag-edge").count() == 4
+            assert p.evaluate("() => !window.__xss")
+            p.locator('dialog .dag-node[data-key="root"]').click()
+            assert p.locator("dialog .dag-edge.is-active").count() == 2
+            assert p.locator('dialog .dag-node[data-key="root"].is-active').count() == 1
             click("关闭")
             assert not errors,errors
             click("退出工坊")

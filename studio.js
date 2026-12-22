@@ -125,11 +125,69 @@ function discussionOf(t){
  const stanceLabels={propose:'提议',critique:'评审',revise:'修订',approve:'同意'}
  return '<h3 class="space">讨论记录</h3>'+list.map(d=>'<p><em>R'+esc(d.round)+' · '+esc(stanceLabels[d.stance]||d.stance)+'</em> <b>'+esc(d.actor)+'</b>：'+esc(d.content)+'</p>').join('')
 }
+function dagSvgOf(plan,children){
+ const nodes=children.length?children.map(c=>({id:c.id,key:c.plan_key||c.id.slice(0,6),title:c.title||'',actor:c.coordinator||'',state:c.state||'pending',deps:c.depends_on||[]})):((plan&&Array.isArray(plan.subtasks))?plan.subtasks.map(st=>({id:'',key:st.key,title:st.title||'',actor:st.assignee||'',state:'pending',deps:st.depends_on||[]})):[])
+ if(!nodes.length||nodes.length>30)return ''
+ const byKey=new Map(),idToKey=new Map()
+ nodes.forEach(n=>{byKey.set(n.key,n);if(n.id)idToKey.set(n.id,n.key)})
+ if(byKey.size!==nodes.length)return ''
+ const normDeps=new Map(),inDeg=new Map(),outs=new Map()
+ for(const n of nodes){inDeg.set(n.key,0);outs.set(n.key,[])}
+ for(const n of nodes){
+  const ds=[]
+  for(const d of n.deps){
+   const dk=byKey.has(d)?d:(idToKey.get(d)||'')
+   if(!dk||dk===n.key||!byKey.has(dk))return ''
+   if(!ds.includes(dk)){ds.push(dk);outs.get(dk).push(n.key);inDeg.set(n.key,inDeg.get(n.key)+1)}
+  }
+  normDeps.set(n.key,ds)
+ }
+ const q=[],depth=new Map()
+ for(const n of nodes)if(inDeg.get(n.key)===0){q.push(n.key);depth.set(n.key,0)}
+ let seen=0
+ while(q.length){
+  const k=q.shift();seen++
+  for(const nxt of outs.get(k)){
+   depth.set(nxt,Math.max(depth.get(nxt)||0,(depth.get(k)||0)+1))
+   inDeg.set(nxt,inDeg.get(nxt)-1)
+   if(inDeg.get(nxt)===0)q.push(nxt)
+  }
+ }
+ if(seen!==nodes.length)return ''
+ const layers=[]
+ for(const n of nodes){const d=depth.get(n.key)||0;if(!layers[d])layers[d]=[];layers[d].push(n)}
+ const nw=156,nh=58,gx=52,gy=22,px=16,py=16
+ const maxRows=Math.max(...layers.map(l=>l.length),1)
+ const w=px*2+layers.length*nw+Math.max(0,layers.length-1)*gx
+ const h=py*2+maxRows*nh+Math.max(0,maxRows-1)*gy
+ const pos=new Map()
+ layers.forEach((col,ci)=>{
+  const colH=col.length*nh+Math.max(0,col.length-1)*gy
+  const offY=Math.round((h-colH)/2)
+  col.forEach((n,ri)=>pos.set(n.key,{x:px+ci*(nw+gx),y:offY+ri*(nh+gy)}))
+ })
+ const markerId='dag-arrow'
+ let edgesSvg='',nodesSvg=''
+ for(const n of nodes){
+  const to=pos.get(n.key)
+  for(const dk of normDeps.get(n.key)){
+   const fr=pos.get(dk),x1=fr.x+nw,y1=fr.y+nh/2,x2=to.x,y2=to.y+nh/2,cx=Math.round((x1+x2)/2)
+   edgesSvg+='<path class="dag-edge" data-from="'+esc(dk)+'" data-to="'+esc(n.key)+'" d="M'+x1+','+y1+' C'+cx+','+y1+' '+cx+','+y2+' '+x2+','+y2+'" marker-end="url(#'+markerId+')"/>'
+  }
+ }
+ const clip=(str,n)=>{const a=Array.from(String(str||''));return a.length>n?a.slice(0,n-1).join('')+'…':a.join('')}
+ for(const n of nodes){
+  const p=pos.get(n.key),label=clip(n.title.replace(/^\[[^\]]+\]\s*/,''),12)
+  nodesSvg+='<g class="dag-node dag-'+esc(n.state)+'" data-op="dag_focus" data-key="'+esc(n.key)+'" data-value="'+esc(n.id)+'" transform="translate('+p.x+','+p.y+')"><title>'+esc(n.key+' · '+n.title+' ('+n.actor+')')+'</title><rect width="'+nw+'" height="'+nh+'" rx="10"/><circle class="dag-dot" cx="14" cy="18" r="4"/><text class="dag-key" x="24" y="22">'+esc(clip(n.key,10))+'</text><text class="dag-actor" x="'+(nw-10)+'" y="22" text-anchor="end">'+esc(clip(n.actor,7))+'</text><text class="dag-title" x="10" y="42">'+esc(label)+'</text></g>'
+ }
+ return '<div class="dag-wrap"><svg class="dag-svg" viewBox="0 0 '+w+' '+h+'" width="'+w+'" height="'+h+'" role="img" aria-label="DAG 拓扑图"><defs><marker id="'+markerId+'" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker></defs>'+edgesSvg+nodesSvg+'</svg></div>'
+}
 function planOf(t){
  const ps=t.plan_status||'none', plan=t.plan, children=(s.tasks||[]).filter(x=>x.parent_id===t.id)
  if(ps==='none'&&!plan&&!children.length)return ''
  const psLabels={none:'无计划',draft:'草稿待批',converged:'讨论收敛待批',approved:'自动派工中',paused:'已暂停',completed:'全部完成',aborted:'已中止'}
  let h='<h3 class="space">拆单计划与子任务</h3><div class="row"><em>'+esc(psLabels[ps]||ps)+'</em>'+(t.plan_sha256?'<small>sha256:'+esc(t.plan_sha256.slice(0,12))+'</small>':'')+'</div>'
+ h+=dagSvgOf(plan,children)
  if(plan&&plan.subtasks&&!children.length){
   h+=plan.subtasks.map(st=>'<p><code>'+esc(st.key)+'</code> '+esc(st.title)+' <small>→ '+esc(st.assignee)+(st.depends_on?.length?' · 依赖 '+esc(st.depends_on.join(',')):'')+'</small></p>').join('')
  }
@@ -169,6 +227,16 @@ document.addEventListener('click',e=>{
  if(op==='close')return modal.close()
  if(op==='page'){page=+v;render();return}
  if(op==='toggle_archived'){showArchived=!showArchived;render();return}
+ if(op==='dag_focus'){
+  const k=b.dataset.key,wrap=b.closest('.dag-wrap')
+  if(wrap){
+   wrap.querySelectorAll('.dag-node').forEach(n=>n.classList.toggle('is-active',n.dataset.key===k))
+   wrap.querySelectorAll('.dag-edge').forEach(ed=>ed.classList.toggle('is-active',ed.dataset.from===k||ed.dataset.to===k))
+  }
+  const row=v&&modal.querySelector('button[data-op="detail"][data-value="'+CSS.escape(v)+'"]')
+  if(row){row.scrollIntoView({block:'nearest',behavior:'smooth'});row.classList.add('dag-row-hit');setTimeout(()=>row.classList.remove('dag-row-hit'),900)}
+  return
+ }
  if(op==='detail')return detail(v)
  if(s.demo&&['quit','recent','demo','open','restore','create'].includes(op)&&!confirm('离开体验模式会清空临时数据，继续吗？'))return
  if(op==='recent')return api('recent',{path:v})

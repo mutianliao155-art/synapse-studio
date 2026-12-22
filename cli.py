@@ -100,10 +100,19 @@ def run_cli(argv=None, env=None):
     p_recover.add_argument("--reason", required=True)
     p_recover.add_argument("--confirm", action="store_true", help="Explicit user confirmation required")
 
+    sub.add_parser("mcp-server", help="Run zero-dependency Stdio JSON-RPC 2.0 MCP server")
+    sub.add_parser("mcp-config", help="Print MCP client configuration JSON snippet")
+
     args = p.parse_args(argv)
+    if args.cmd == "mcp-config":
+        from mcp_server import build_mcp_config
+        return build_mcp_config(args.station or "")
     if not args.station or not str(args.station).strip():
         raise ValueError("station directory required (--station or SYNAPSE_STATION_DIR)")
     root = Path(args.station)
+    if args.cmd == "mcp-server":
+        from mcp_server import serve_stdio
+        return {"_mcp_served": True, "exit_code": serve_stdio(root)}
 
     if args.cmd in ("list", "status", "resume", "discuss", "subtasks"):
         with Station(root, object(), inspect_only=True) as st:
@@ -192,6 +201,8 @@ def main(argv=None):
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
+    if isinstance(out, dict) and out.get("_mcp_served"):
+        return int(out.get("exit_code", 0))
     if "--brief" in (sys.argv[1:] if argv is None else argv):
         if "brief" in out:
             print(out["brief"])

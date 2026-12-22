@@ -4,3 +4,20 @@
 @media(max-width:780px){nav{display:grid;grid-template-columns:repeat(3,1fr);gap:2px}nav button{justify-content:center;font-size:13px;padding:8px 2px;margin:0}.task span:nth-child(2){display:block;grid-column:1;grid-row:2}.task em{grid-column:2;grid-row:1}.task{row-gap:4px}.task progress{display:inline-block;width:65%;margin-left:8px}}
 
 dialog .person{padding:10px 0}dialog .person .link{padding:3px}dialog .person em{white-space:nowrap}
+.dag-wrap{margin:12px 0;padding:10px;border:1px solid var(--line);border-radius:12px;background:#f8fafc;overflow-x:auto}
+.dag-svg{display:block;max-width:none;height:auto}
+.dag-edge{fill:none;stroke:#94a3b8;stroke-width:1.75;transition:stroke .15s,stroke-width .15s}
+.dag-edge.is-active{stroke:#0f766e;stroke-width:2.5}
+.dag-node{cursor:pointer}
+.dag-node rect{fill:#fff;stroke:#cbd5e1;stroke-width:1.4;transition:stroke .15s,fill .15s}
+.dag-node:hover rect,.dag-node.is-active rect{stroke:#0f766e;stroke-width:2.2}
+.dag-node text{font-family:inherit;pointer-events:none}
+.dag-key{font-size:11px;font-weight:700;fill:#0f172a}
+.dag-actor{font-size:10px;fill:#64748b}
+.dag-title{font-size:11.5px;fill:#334155}
+.dag-dot{fill:#94a3b8}
+.dag-running rect{fill:#ecfdf5;stroke:#0f766e}.dag-running .dag-dot{fill:#0f766e}
+.dag-merged rect{fill:#f0fdfa;stroke:#14b8a6}.dag-merged .dag-dot{fill:#14b8a6}
+.dag-awaiting_user rect,.dag-paused rect{fill:#fffbeb;stroke:#d97706}.dag-awaiting_user .dag-dot,.dag-paused .dag-dot{fill:#d97706}
+.dag-authorized rect{fill:#eff6ff;stroke:#3b82f6}.dag-authorized .dag-dot{fill:#3b82f6}
+.dag-row-hit{background:#e4f6f1 !important;transition:background .2s}
