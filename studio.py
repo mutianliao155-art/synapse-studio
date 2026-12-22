@@ -222,7 +222,7 @@ class Server(HTTPServer):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--home",type=Path,default=Path.home()/"Synapse Studio P6.1")
+    p.add_argument("--home",type=Path,default=Path.home()/"Synapse Studio")
     p.add_argument("--headless",action="store_true")
     args = p.parse_args()
     with Server(("127.0.0.1",0), Handler) as server:

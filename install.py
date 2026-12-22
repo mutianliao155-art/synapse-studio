@@ -27,5 +27,5 @@ def install(target):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("target",nargs="?",default=Path.home()/"Synapse Studio P6.1 App")
+    parser.add_argument("target",nargs="?",default=Path.home()/"Synapse Studio App")
     print(install(parser.parse_args().target))

@@ -1,29 +1,54 @@
-# Synapse Studio · 协同工坊 P6.1
+# Synapse Studio · 协同工坊（v0.1.0）
 
-## 启动
-Windows 启动器优先使用 python，其次尝试 py -3、Python 3.10+（含 SQLite）和现代浏览器。双击 Start.cmd 即可运行。无需管理员权限、第三方运行库、API 密钥或常驻服务。程序仅监听 127.0.0.1 的临时端口，不要转发或分享启动链接。若浏览器未自动打开，请将窗口中完整地址复制到本机浏览器。
+轻量、离线优先、零第三方运行时依赖的多 AI Agent 协同工作台。用纯 Python 3.10+ 标准库与 SQLite 提供任务账本、断点交接、受控派发、结果回收与跨入口接力能力。
 
-源代码包还可双击 Install.cmd 复制到用户目录 Synapse Studio P6.1 App，或运行 python -B -E -S -X utf8 install.py "新目录"。仅安装运行文件，拒绝覆盖已有目录。复制版不含安装器、测试和开发工具。卸载前先退出，程序目录和工作站数据分开保管。
+## 快速开始
 
-## 使用
-1. 体验模式会生成临时成员和三条虚构任务。切站或正常退出将清理整个体验目录，包括导出及备份。不要在体验站保存真实工作。
-2. 新建工作站需指定全新绝对路径。可选双人、个人、办公模板或导入此前导出的成员 JSON。默认站点及最近使用列表位于用户目录 Synapse Studio P6.1 下。命令行可用 python -B -E -S -X utf8 studio.py --home "专用目录" 修改默认位置。
-3. 从工作概览新建任务，填写项目和标题。相同项目的规范化同名任务复用原单。输入“继续 任务编号”可接续，多个候选需明确选择。任务中心支持检索与状态筛选。
-4. 进入任务详情授权并派发，保存断点后可交接。接任者需重新授权，提交验收后由用户确认完成。此确认只更新本地账本，不执行 Git 合并。原协调者不可用时须先核实原执行已停止再恢复。
-5. Agent 管理支持增删、角色、能力、状态和适配器编辑。mock 只模拟派发，manual 生成交接文本，file 写入 data/deliveries，cli 默认关闭。角色与能力是描述字段，不代表权限。无真实模型或自动结果采集。
-6. 工作站管理列出最近使用的独立站点。打开仅支持本版本或兼容独立站点，禁止选择原协同工坊生产目录。正式重新打开站点会暂停原已授权或执行中的任务。命令行 status、backup、export 不改变任务状态。正常关闭请用“退出工坊”，仅关闭浏览器标签不会结束服务。
-7. 配置导出仅含成员，备份包含配置和任务历史，不包含交付文件。恢复仅使用自己可信的本地快照，指定新的目标目录。存储为本地明文，适用于可信单用户环境，不能作为企业权限隔离。
+- **环境要求**：Python 3.10+（内置 SQLite）与现代浏览器，无需管理员权限、API 密钥或常驻后台服务。
+- **直接启动**：双击 `Start.cmd` 或运行 `python -B -E -S -X utf8 studio.py`。程序仅监听 `127.0.0.1` 随机端口并启用随机访问令牌，请勿对外转发启动链接。
+- **独立安装**：双击 `Install.cmd` 安装到用户目录 `Synapse Studio App`，或运行：
+  ```bash
+  python -B -E -S -X utf8 install.py "目标新目录"
+  ```
+  安装器仅复制运行文件，拒绝覆盖已有目录；程序目录与工作站数据目录（默认用户目录下 `Synapse Studio`）分离存放。
 
-## 开发验证
-源码目录运行 python -B -E -S -X utf8 -m unittest discover -v。可选浏览器验收需 Python Playwright 和 Chrome，运行 python -B -X utf8 ui_checks.py。测试仅使用临时安装目录和虚构数据。
+## 核心能力
 
+1. **体验模式与多工作站隔离**
+   - 首次打开可进入「体验模式」（临时目录 + 示例成员与任务，退出即清空），或新建/打开独立的本地工作站目录。
+   - 支持双人（`minimal`）、个人（`personal`）、办公（`office`）模板及成员配置导入导出；支持 SQLite 一致性快照备份与新目录恢复。
+2. **只读环境与 Agent 发现（`discovery.py`）**
+   - 界面「环境检测」与命令行 `python -B -E -S -X utf8 discovery.py` 共用同一只读探测内核。
+   - 仅检查本地 `SYNAPSE_AGENT_DIRS`、`PATH` 与常见本地目录（含已校验的本机软链/目录联接，如 nvm、Scoop、WinGet），拒绝 UNC 网络共享与映射盘，不执行任何候选程序、不联网、不读取凭据。仅在用户手动确认后登记为 `manual` 成员。
+3. **标准适配器与结果回收（`adapters.py`）**
+   - 支持 `mock`、`manual`、`file`、`cli` 四种适配器，统一生成唯一 `dispatch_id` 信封并在账本记录活跃派发。
+   - `file` 适配器在工作站 `data/deliveries/` 下写入 `<dispatch_id>.task.json`，前端「回收结果」或 API `action="collect"` 自动读取对应 `<dispatch_id>.result.json`（或粘贴标准结果 JSON），严格校验 `task_id`、`dispatch_id`、路径边界与状态机，拒绝旧回执与路径逃逸。
+4. **受控外部 CLI 接入（默认关闭）**
+   - `cli` 适配器默认关闭；仅当宿主显式传入或工作站存在本机私有文件 `config/cli_allowlist.private.json` 时启用 `SubprocessRunner`。
+   - 按成员名显式白名单配置本地绝对路径 `argv` 列表，全程 `shell=False`、任务 JSON 通过 `stdin` 传入、支持超时强杀；异常退出或非法回执一律安全转回 `paused` 且绝不自动重试或自动合并。私有白名单文件受 `*.private.json` 规则保护，不会随配置导出或进入 Git。
+5. **跨入口接力 CLI（`cli.py`）**
+   - 任意外部 Agent 或脚本可通过同一命令行无缝查单、续接与交接（支持 `--station <目录>` 或环境变量 `SYNAPSE_STATION_DIR`，加 `--brief` 输出单行摘要）：
+     ```bash
+     python -B -E -S -X utf8 cli.py --station "工作站目录" list
+     python -B -E -S -X utf8 cli.py --station "工作站目录" --brief resume "继续 关键词或任务ID"
+     python -B -E -S -X utf8 cli.py --station "工作站目录" status <task_id>
+     python -B -E -S -X utf8 cli.py --station "工作站目录" handoff <task_id> --from A --to B --reason "交接原因"
+     python -B -E -S -X utf8 cli.py --station "工作站目录" recover <task_id> --to B --reason "离线恢复" --confirm
+     ```
+   - `list`、`status`、`resume` 严格以只读模式打开账本，绝不修改任务状态或自动建单。
 
-## 跨电脑路径和接力复核
-程序及数据默认目录按当前 Windows 用户主目录生成，无固定用户名。最近列表中，默认数据目录下的工作站使用相对路径，外部工作站使用绝对路径。复制前请关闭服务。旧版条目没有身份信息，首次请通过“打开已有工作站”核对并重新定位。若只迁移成员配置，请导出后在目标电脑导入，避免复制私人数据。完成度达到 100% 的任务在协调者恢复后可提交已有成果复核，无需重新派发。
+## 开发与验收
 
-## P6.1 环境检测
-在欢迎页或 Agent 管理页选择“环境检测”。只读命令为 python -B -E -S -X utf8 discovery.py。检测不需要打开站点。界面通过本机回环服务调用相同模块。用户确认添加才登记 manual 成员，不执行候选，也不查登录、额度、模型或凭据。仅按文件名发现候选，无法证明文件真实身份。原 P5 安装和数据目录保持独立。
+- **全量单元测试**：
+  ```bash
+  python -B -E -S -X utf8 -m unittest discover -v
+  ```
+- **可选 Chrome 浏览器端到端验收**（需 Python Playwright 与 Chrome/Chromium，可用 `SYNAPSE_CHROME_EXE` 指定浏览器路径）：
+  ```bash
+  python -B -X utf8 ui_checks.py
+  ```
 
-优先检查进程环境变量 SYNAPSE_AGENT_DIRS 中以分号分隔的本机绝对目录，再查 PATH 和有限常用目录。可在独立启动窗口临时设置该变量后启动，勿填文件名或密钥。仅查这些目录的直接子文件，不递归，最多处理 256 项。按产品取首个候选，反重力可能为桌面程序或 agy CLI。若目录拒绝访问、重定向、网络共享或超过上限，未命中项保守标为无法完整检查。非 Windows 环境仅报告运行时。检测结果不返回用户路径。当前方案适用于可信本地单用户环境，不保证对抗扫描时恶意替换目录。
+## 安全边界说明
 
-开发验证使用 python -B -E -S -X utf8 -m unittest discover 与 python -B -X utf8 ui_checks.py。浏览器测试需 Chrome 和 Python Playwright。测试使用临时目录和模拟候选，勿将 *.private.json 装入发行包。
+- 本地数据以明文 JSON / SQLite 存储，面向可信单用户本地环境，不提供多租户权限隔离。
+- 人工确认完成（`merge`）仅更新本地任务账本，不会自动执行 `git merge` 或 `git push`。
