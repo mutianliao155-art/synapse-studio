@@ -2,6 +2,8 @@
 import json
 import os
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -127,27 +129,61 @@ class SubprocessRunner:
         env["SYNAPSE_DISPATCH_ID"] = str(envelope.get("dispatch_id", ""))
         return env
 
-    def __call__(self, payload_json):
+    def __call__(self, payload_json, *, cancel_event=None):
         envelope = json.loads(payload_json)
         actor = envelope.get("coordinator")
         if actor not in self.allowlist:
             raise PermissionError(f"CLI command not allowlisted for {actor}")
         entry = self.allowlist[actor]
         env = self._build_env(entry, envelope)
-        try:
-            proc = subprocess.run(
-                entry["argv"],
-                input=payload_json,
-                text=True,
-                capture_output=True,
-                shell=False,
-                timeout=entry["timeout"],
-                cwd=entry["cwd"],
-                env=env,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except subprocess.TimeoutExpired:
+        proc = subprocess.Popen(
+            entry["argv"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            shell=False,
+            cwd=entry["cwd"],
+            env=env,
+            encoding="utf-8",
+            errors="replace",
+        )
+        io_box = {}
+
+        def _comm():
+            try:
+                io_box["out"], io_box["err"] = proc.communicate(input=payload_json)
+            except Exception as exc:
+                io_box["exc"] = exc
+
+        comm_thread = threading.Thread(target=_comm, daemon=True)
+        comm_thread.start()
+        deadline = time.monotonic() + entry["timeout"]
+        cancelled = False
+        timed_out = False
+        while comm_thread.is_alive():
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            comm_thread.join(0.05)
+
+        if cancelled or timed_out:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            comm_thread.join(1.0)
+            if comm_thread.is_alive():
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                comm_thread.join(1.0)
+            if cancelled:
+                return dict(status="cancelled", returncode=proc.returncode)
             return dict(
                 status="timeout",
                 auto_result=dict(
@@ -159,8 +195,12 @@ class SubprocessRunner:
                     next_step="核对外部 CLI 状态后再决定是否重新授权",
                 ),
             )
+        if "exc" in io_box:
+            raise io_box["exc"]
+        stdout = io_box.get("out") or ""
+        stderr = io_box.get("err") or ""
         if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            err_tail = (stderr or stdout).strip()[-400:]
             detail = f"CLI 退出码 {proc.returncode}" + (f"：{err_tail}" if err_tail else "")
             return dict(
                 status="failed",
@@ -174,7 +214,7 @@ class SubprocessRunner:
                     next_step="排查外部 CLI 报错后再决定是否重新授权",
                 ),
             )
-        raw_out = (proc.stdout or "").strip()
+        raw_out = stdout.strip()
         if len(raw_out.encode("utf-8")) > MAX_RESULT_BYTES or not raw_out:
             return dict(
                 status="invalid_output",
@@ -257,10 +297,14 @@ class CLI:
     def __init__(self, runner=None):
         self.runner = runner
 
-    def send(self, task):
+    def send(self, task, *, cancel_event=None):
         if self.runner is None:
             raise PermissionError("CLI runner not configured")
-        res = self.runner(json.dumps(task, ensure_ascii=False))
+        payload = json.dumps(task, ensure_ascii=False)
+        if cancel_event is not None and isinstance(self.runner, SubprocessRunner):
+            res = self.runner(payload, cancel_event=cancel_event)
+        else:
+            res = self.runner(payload)
         if isinstance(res, dict):
             return dict(adapter="cli", dispatch_id=task.get("dispatch_id"), **res)
         return res

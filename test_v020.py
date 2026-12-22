@@ -221,6 +221,59 @@ class TestV020EvidenceAndMergeGate(unittest.TestCase):
             finally:
                 app.close()
 
+    def test_pause_terminates_cli_and_blocks_redispatch_until_exit(self):
+        import sys
+        import threading
+        import time
+        from station import Station
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            root = Path(tmp) / "station"
+            script = Path(tmp) / "sleeper.py"
+            script.write_text(
+                "import json, sys, time\n"
+                "env = json.loads(sys.stdin.read())\n"
+                "time.sleep(10)\n"
+                "print(json.dumps({'task_id': env['id'], 'dispatch_id': env['dispatch_id'], 'outcome': 'deliver', 'done': 'done'}))\n",
+                encoding="utf-8",
+            )
+            app = Studio(home)
+            try:
+                app.run(dict(action="create", version=app.version, path=str(root), profile="minimal"))
+                app.run(dict(action="add", version=app.version, name="慢CLI", adapter="cli", roles=["exec"], capabilities=["code"]))
+                allow = {"慢CLI": {"argv": [sys.executable, "-B", "-E", "-S", "-X", "utf8", str(script)], "timeout": 15}}
+                (root / "config" / "cli_allowlist.private.json").write_text(json.dumps(allow), encoding="utf-8")
+                app.close()
+                app.s = Station(root, app.key)
+
+                st = app.run(dict(action="submit", version=app.version, actor="慢CLI", project="P", title="防重入测试"))
+                tid = st["selected"]
+                app.run(dict(action="authorize", version=app.version, id=tid))
+                disp = app.run(dict(action="dispatch", version=app.version, id=tid))
+                self.assertIn(tid, disp["async_tasks"])
+
+                # Simulate an old worker still alive while trying to re-dispatch
+                hold = threading.Event()
+                app.run(dict(action="pause", version=app.version, id=tid, progress=10, done="暂停", next_step="等待退出"))
+                # Wait for real subprocess to be terminated promptly (< 2s, not 10s)
+                t0 = time.monotonic()
+                while tid in app._live_workers and app._live_workers[tid]["thread"].is_alive():
+                    self.assertLess(time.monotonic() - t0, 3.0)
+                    time.sleep(0.05)
+
+                # Now inject a still-alive worker stub to verify the hard re-dispatch gate
+                stub_thread = threading.Thread(target=hold.wait, args=(5,), daemon=True)
+                stub_thread.start()
+                app._live_workers[tid] = {"dispatch_id": "old", "cancel": threading.Event(), "thread": stub_thread}
+                app.run(dict(action="authorize", version=app.version, id=tid))
+                with self.assertRaisesRegex(ValueError, "尚未退出"):
+                    app.run(dict(action="dispatch", version=app.version, id=tid))
+                hold.set()
+                stub_thread.join(2)
+            finally:
+                app.close()
+
 
 if __name__ == "__main__":
     unittest.main()

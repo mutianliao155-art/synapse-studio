@@ -44,9 +44,16 @@ class Studio:
         self.quit = False
         self._lock = threading.RLock()
         self._async_dispatches = {}
+        self._live_workers = {}
 
     def close(self):
+        workers = list(self._live_workers.values())
+        for w in workers:
+            w["cancel"].set()
+        for w in workers:
+            w["thread"].join(1.5)
         self._async_dispatches.clear()
+        self._live_workers.clear()
         if self.s:
             self.s.close()
             self.s = None
@@ -126,59 +133,85 @@ class Studio:
                     "SELECT body FROM relay_tasks ORDER BY rowid DESC")]
                 data.update(root=str(s.root),identity=s.registry.identity,tasks=tasks,
                             agents=s.registry.profile()["agents"],
-                            async_tasks=sorted(self._async_dispatches))
+                            async_tasks=sorted(self._async_dispatches),
+                            exiting_tasks=sorted(
+                                tid for tid, w in self._live_workers.items()
+                                if w["thread"].is_alive() and tid not in self._async_dispatches
+                            ))
             return data
 
     def _clear_async(self, task_id, dispatch_id):
         if self._async_dispatches.get(task_id) == dispatch_id:
             self._async_dispatches.pop(task_id, None)
 
+    def _cancel_worker(self, task_id):
+        self._async_dispatches.pop(task_id, None)
+        live = self._live_workers.get(task_id)
+        if live is not None:
+            live["cancel"].set()
+
     def _dispatch_cli_async(self, station, task_id, actor, adapter):
+        live = self._live_workers.get(task_id)
+        if live is not None and live["thread"].is_alive():
+            live["cancel"].set()
+            raise ValueError("该任务的上一次后台 CLI 进程尚未退出，请等待旧进程退出后再重新派发")
         adapter, task, dispatch_id, envelope = station.dispatcher.prepare_dispatch(
             task_id, actor, user_key=self.key
         )
+        cancel_event = threading.Event()
         self._async_dispatches[task_id] = dispatch_id
+        worker_rec = {"dispatch_id": dispatch_id, "cancel": cancel_event, "thread": None}
 
         def worker():
             try:
-                res = adapter.send(envelope)
-            except Exception as exc:
+                try:
+                    res = adapter.send(envelope, cancel_event=cancel_event)
+                except Exception as exc:
+                    with self._lock:
+                        self._clear_async(task_id, dispatch_id)
+                        if self.s is not station or station.registry.closed or cancel_event.is_set():
+                            return
+                        try:
+                            cur = station.relay.resume(resume_id=task_id)
+                            if cur.get("state") == "running" and cur.get("active_dispatch") == dispatch_id:
+                                station.relay.change(
+                                    task_id, actor, "pause",
+                                    progress=cur["progress"],
+                                    done=f"CLI 派发异常：{exc}",
+                                    next_step="核对外部 CLI 状态后再重新授权",
+                                )
+                                self.version += 1
+                        except Exception:
+                            pass
+                    return
                 with self._lock:
                     self._clear_async(task_id, dispatch_id)
-                    if self.s is not station or station.registry.closed:
+                    if self.s is not station or station.registry.closed or cancel_event.is_set():
                         return
                     try:
                         cur = station.relay.resume(resume_id=task_id)
-                        if cur.get("state") == "running" and cur.get("active_dispatch") == dispatch_id:
-                            station.relay.change(
-                                task_id, actor, "pause",
-                                progress=cur["progress"],
-                                done=f"CLI 派发异常：{exc}",
-                                next_step="核对外部 CLI 状态后再重新授权",
-                            )
-                            self.version += 1
+                        if cur.get("state") != "running" or cur.get("active_dispatch") != dispatch_id:
+                            return
+                        station.dispatcher.finalize_dispatch(
+                            task_id, actor, cur, dispatch_id, res, user_key=self.key
+                        )
+                        self.version += 1
                     except Exception:
                         pass
-                return
-            with self._lock:
-                self._clear_async(task_id, dispatch_id)
-                if self.s is not station or station.registry.closed:
-                    return
-                try:
-                    cur = station.relay.resume(resume_id=task_id)
-                    if cur.get("state") != "running" or cur.get("active_dispatch") != dispatch_id:
-                        return
-                    station.dispatcher.finalize_dispatch(
-                        task_id, actor, cur, dispatch_id, res, user_key=self.key
-                    )
-                    self.version += 1
-                except Exception:
-                    pass
+            finally:
+                with self._lock:
+                    if self._live_workers.get(task_id) is worker_rec:
+                        self._live_workers.pop(task_id, None)
 
+        thread = threading.Thread(target=worker, daemon=True)
+        worker_rec["thread"] = thread
+        self._live_workers[task_id] = worker_rec
         try:
-            threading.Thread(target=worker, daemon=True).start()
+            thread.start()
         except Exception as exc:
             self._clear_async(task_id, dispatch_id)
+            if self._live_workers.get(task_id) is worker_rec:
+                self._live_workers.pop(task_id, None)
             try:
                 station.relay.change(
                     task_id, actor, "pause",
@@ -264,7 +297,7 @@ class Studio:
                         r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
                                  ("reason","target","progress","done","next_step") if k in d})
                         if action in ("pause","deliver","handoff","recover"):
-                            self._async_dispatches.pop(i, None)
+                            self._cancel_worker(i)
                     else:
                         raise ValueError("未知操作")
             self.version += 1

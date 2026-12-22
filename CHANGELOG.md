@@ -7,7 +7,11 @@
 - **Test receipt verification**: Result collection supports optional `test_receipt` (`command`, `exit_code`, `passed`, `failed`, `report_path`, `report_sha256`, `finished_at`), hashing report files and rejecting failing (`exit_code != 0` / `failed > 0`) or stale (`finished_at < dispatched_at`) receipts on `deliver`.
 - **Merge strong verification gate (`Station.merge`)**: `merge` re-hashes every verified artifact and test report on disk before closing a task, blocking merge if any file is missing or tampered with. Supports `require_evidence=True` with explicit audited `override_reason` persisted in `task["merge_audit"]`.
 - **UI & CLI evidence visibility**: `studio.js` renders an「产物与测试证据」section in task details (`sha256` prefix, size, test summary, and merge audit); `cli.py status` runs live read-only evidence re-verification and includes `evidence_check` in JSON and `--brief` output.
-- **Tests**: Added `test_v020.py` covering artifact hashing, tamper/deletion merge blocking, test receipt freshness/pass validation, `require_evidence` + `override_reason` audit, path traversal rejection, and CLI live status verification.
+- **Tests**: Added `test_v020.py` covering artifact hashing, tamper/deletion merge blocking, test receipt freshness/pass validation, `require_evidence` + `override_reason` audit, path traversal rejection, CLI live status verification, active subprocess cancellation, and old-process exit gate.
+
+### Fixed
+- **Old-process exit confirmation gate & active cancellation (P1)**: Switched `SubprocessRunner` to cancellable `Popen` so pausing a task or closing Studio actively terminates running background CLI subprocesses, and blocked re-dispatching the same task until the prior worker thread has exited (preventing duplicate concurrent execution).
+- **Windows CI 8.3 short/long path mismatch**: Normalized `TemporaryDirectory` base path with `.resolve()` in `test_review.py` so `test_identity_change` and `test_history_failure` pass cleanly on GitHub Actions `windows-latest` (`RUNNER~1` vs `runneradmin`).
 
 ## v0.1.2 (2026-12-22)
 

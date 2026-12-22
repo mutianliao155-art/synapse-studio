@@ -29,7 +29,7 @@
 4. **受控外部 CLI 接入（默认关闭）**
    - `cli` 适配器默认关闭；仅当宿主显式传入或工作站存在本机私有文件 `config/cli_allowlist.private.json` 时启用 `SubprocessRunner`。
    - 按成员名显式白名单配置本地绝对路径 `argv` 列表，全程 `shell=False`、任务 JSON 通过 `stdin` 传入、支持超时强杀；异常退出或非法回执一律安全转回 `paused` 且绝不自动重试或自动合并。私有白名单文件受 `*.private.json` 规则保护，不会随配置导出或进入 Git。
-   - 默认仅透传最小安全环境变量；若外部 CLI（例如 Windows 下的 Node 系工具）需要额外变量，可在对应条目中显式添加 `"env_passthrough": ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"]`。退出 Studio 不会强杀已在后台运行的外部 CLI 进程，其可能继续运行至配置的 `timeout`。
+   - 默认仅透传最小安全环境变量；若外部 CLI（例如 Windows 下的 Node 系工具）需要额外变量，可在对应条目中显式添加 `"env_passthrough": ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"]`。暂停任务或退出 Studio 时会主动终止仍在运行的后台 CLI 子进程，且旧进程完全退出前禁止对同一任务重复派发。
 5. **跨入口接力 CLI（`cli.py`）**
    - 任意外部 Agent 或脚本可通过同一命令行无缝查单、续接与交接（支持 `--station <目录>` 或环境变量 `SYNAPSE_STATION_DIR`，加 `--brief` 输出单行摘要）：
      ```bash

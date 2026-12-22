@@ -13,7 +13,7 @@ class ReviewTests(unittest.TestCase):
     def setUp(self):
         tmp=TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home=Path(tmp.name)/"王 小明"
+        self.home=Path(tmp.name).resolve()/"王 小明"
         self.app=Studio(self.home)
         self.addCleanup(self.app.close)
 
