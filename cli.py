@@ -6,6 +6,7 @@ import re
 import sys
 from pathlib import Path
 
+from evidence import revalidate_evidence
 from relay import CONTINUE, normalized
 from station import Station
 
@@ -28,12 +29,25 @@ def _match_tasks(tasks, query, project=None):
     return [t for t in pool if suffix in normalized(t["title"]) or suffix in normalized(t["project"]) or t["id"].startswith(suffix)]
 
 
-def _brief(task):
-    return (
+def _brief(task, evidence_check=None):
+    base = (
         f"[{task['id'][:8]}] {task['project']} · {task['title']} | "
         f"协调者: {task['coordinator']} | 状态: {task['state']} ({task['progress']}%) | "
         f"下一步: {task['next_step'] or '无'}"
     )
+    if evidence_check:
+        parts = []
+        v_count = sum(1 for a in evidence_check.get("artifacts", []) if a.get("status") == "verified")
+        if v_count:
+            parts.append(f"已验产物 {v_count} 项")
+        tr = evidence_check.get("test_receipt")
+        if tr:
+            parts.append(f"测试 {tr.get('status')} ({tr.get('passed', 0)} passed/{tr.get('failed', 0)} failed)")
+        if not evidence_check.get("ok"):
+            parts.append("校验异常: " + "；".join(evidence_check.get("issues", [])))
+        if parts:
+            base += " | 证据: " + ", ".join(parts)
+    return base
 
 
 def run_cli(argv=None, env=None):
@@ -96,7 +110,13 @@ def run_cli(argv=None, env=None):
                 if len(hits) > 1:
                     raise ValueError(f"ambiguous task id prefix: {args.task_id}")
                 hit = hits[0]
-                return dict(station_id=st.registry.identity, task=hit, brief=_brief(hit))
+                ev_check = revalidate_evidence(hit, allowed_roots=[st.root])
+                return dict(
+                    station_id=st.registry.identity,
+                    task=hit,
+                    evidence_check=ev_check,
+                    brief=_brief(hit, ev_check),
+                )
             hits = _match_tasks(tasks, args.query, project=args.project)
             if len(hits) == 1:
                 return dict(matched=True, station_id=st.registry.identity, task=hits[0], brief=_brief(hits[0]))

@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from adapters import Dispatcher, Mock, Manual, File, CLI, SubprocessRunner
+from evidence import revalidate_evidence
 from registry import Registry, Agent
 from relay import Relay
 
@@ -159,8 +160,11 @@ class Station:
                     cli_allowlist = read(allow_file)
             if cli_allowlist is not None:
                 cli_runner = SubprocessRunner(cli_allowlist)
-            self.dispatcher = Dispatcher(self.relay, dict(mock=Mock(), manual=Manual(), cli=CLI(cli_runner),
-                                         file=File(self.root / "data/deliveries")))
+            self.dispatcher = Dispatcher(
+                self.relay,
+                dict(mock=Mock(), manual=Manual(), cli=CLI(cli_runner), file=File(self.root / "data/deliveries")),
+                allowed_roots=[self.root],
+            )
             self._reset_execution()
         except BaseException:
             self.close()
@@ -177,6 +181,32 @@ class Station:
                     t["active_dispatch"] = None
                     t["next_step"] = "重启后核对执行情况，再授权。" + t["next_step"]
                     db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), i))
+
+    def merge(self, task_id, actor, *, user_key, override_reason="", require_evidence=False):
+        if self.registry.closed or self.relay is None:
+            raise RuntimeError("closed or read-only station")
+        if user_key is not self.relay._key:
+            raise PermissionError("explicit user confirmation required")
+        task = self.relay.resume(resume_id=task_id)
+        if "id" not in task:
+            raise KeyError(task_id)
+        check = revalidate_evidence(task, allowed_roots=[self.root])
+        if not check["ok"]:
+            raise ValueError("产物校验失败，无法确认完成：" + "；".join(check["issues"]))
+        reason = override_reason.strip() if isinstance(override_reason, str) else ""
+        if "\x00" in reason or len(reason) > 300:
+            raise ValueError("invalid override_reason")
+        if require_evidence and not check["has_verified_evidence"] and not reason:
+            raise ValueError("缺少可验证产物或测试回执，请填写人工豁免理由 (override_reason)")
+        audit = dict(
+            verified_at=check["verified_at"],
+            has_verified_evidence=check["has_verified_evidence"],
+            override_reason=reason,
+            verified_artifacts=sum(1 for a in check["artifacts"] if a.get("status") == "verified"),
+            test_status=(check["test_receipt"]["status"] if check["test_receipt"] else None),
+        )
+        updated = self.relay.change(task_id, actor, "merge", user_key=user_key, merge_audit=audit)
+        return updated, check
 
     def export(self):
         if self.registry.closed:

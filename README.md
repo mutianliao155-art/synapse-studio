@@ -1,4 +1,4 @@
-# Synapse Studio · 协同工坊（v0.1.2）
+# Synapse Studio · 协同工坊（v0.2.0）
 
 **中文说明** | [English](README.en.md)
 
@@ -25,6 +25,7 @@
 3. **标准适配器与结果回收（`adapters.py`）**
    - 支持 `mock`、`manual`、`file`、`cli` 四种适配器，统一生成唯一 `dispatch_id` 信封并在账本记录活跃派发。
    - `file` 适配器在工作站 `data/deliveries/` 下写入 `<dispatch_id>.task.json`，前端「回收结果」或 API `action="collect"` 自动读取对应 `<dispatch_id>.result.json`（或粘贴标准结果 JSON），严格校验 `task_id`、`dispatch_id`、路径边界与状态机，拒绝旧回执与路径逃逸。
+   - **可验证产物与 Merge 门禁（`evidence.py`）**：结果 JSON 支持结构化 `artifacts`（`{path, kind, sha256}`，同时兼容旧字符串）与 `test_receipt`（`command`、`exit_code`、`passed`、`failed`、`report_path`、`report_sha256`、`finished_at`）。回收时自动计算工作站内文件 `sha256` 与字节大小，拒绝测试未通过或早于派发时间的旧报告；执行 `merge` 时现场二次核验所有已登记产物与测试报告的完整性，文件缺失或被篡改将直接阻止合并，并支持 `require_evidence=True` + `override_reason` 审计落盘。
 4. **受控外部 CLI 接入（默认关闭）**
    - `cli` 适配器默认关闭；仅当宿主显式传入或工作站存在本机私有文件 `config/cli_allowlist.private.json` 时启用 `SubprocessRunner`。
    - 按成员名显式白名单配置本地绝对路径 `argv` 列表，全程 `shell=False`、任务 JSON 通过 `stdin` 传入、支持超时强杀；异常退出或非法回执一律安全转回 `paused` 且绝不自动重试或自动合并。私有白名单文件受 `*.private.json` 规则保护，不会随配置导出或进入 Git。

@@ -53,7 +53,8 @@ class Relay:
                 return self.resume(project=project, resume_id=suffix)
             return self.resume(project=project, query=name)
         task = dict(id=uuid4().hex, project=project, title=title.strip(), coordinator=actor,
-                    state="pending", progress=0, done="", next_step="", checkpoints=[], coordinator_history=[])
+                    state="pending", progress=0, done="", next_step="", checkpoints=[], coordinator_history=[],
+                    evidence={"artifacts": [], "test_receipt": None}, dispatched_at=None, merge_audit=None)
         self.db.execute("INSERT INTO relay_tasks VALUES(?,?,?,?) ON CONFLICT(project,title_key) DO NOTHING",
                         (task["id"], project, name, json.dumps(task)))
         row = self.db.execute("SELECT body FROM relay_tasks WHERE project=? AND title_key=?",
@@ -61,7 +62,7 @@ class Relay:
         return json.loads(row[0])
 
     def change(self, task_id, actor, action, *, target=None, reason="", progress=None,
-               done="", next_step="", user_key=None, dispatch_id=None):
+               done="", next_step="", user_key=None, dispatch_id=None, evidence=None, merge_audit=None):
         """Serialize transitions. Authorization is modeled by the trusted offline driver."""
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -96,6 +97,7 @@ class Relay:
             elif action == "start" and state == "authorized" and t["progress"] < 100:
                 t["state"] = "running"
                 t["active_dispatch"] = dispatch_id
+                t["dispatched_at"] = datetime.now(timezone.utc).isoformat()
             elif action in ("pause", "deliver") and state == "running":
                 if type(progress) is not int or not t["progress"] <= progress <= 100 or not done.strip():
                     raise ValueError("invalid checkpoint")
@@ -104,8 +106,12 @@ class Relay:
                 t["checkpoints"].append(dict(actor=actor, progress=progress, done=done, next_step=next_step))
                 t.update(progress=progress, done=done, next_step=next_step, active_dispatch=None,
                          state="paused" if action == "pause" else "awaiting_user")
+                if evidence is not None:
+                    t["evidence"] = evidence
             elif action == "merge" and state == "awaiting_user":
                 t["state"] = "merged"
+                if merge_audit is not None:
+                    t["merge_audit"] = merge_audit
             else:
                 raise ValueError(f"cannot {action} from {state}")
             self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), task_id))

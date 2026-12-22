@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from evidence import verify_artifacts, verify_test_receipt
+
 MAX_RESULT_BYTES = 262144
 MAX_CLI_TIMEOUT = 600
 SHELL_META = set('&|><^%!"\r\n\x00')
@@ -16,7 +18,7 @@ BASE_ENV_KEYS = (
 )
 
 
-def normalize_result(raw, *, task, actor, require_dispatch_id=False):
+def normalize_result(raw, *, task, actor, require_dispatch_id=False, allowed_roots=None):
     if isinstance(raw, str):
         raw = json.loads(raw)
     if not isinstance(raw, dict):
@@ -63,10 +65,13 @@ def normalize_result(raw, *, task, actor, require_dispatch_id=False):
             raise ValueError("invalid failed progress")
         if not next_step:
             next_step = "核对失败原因后再决定是否重新授权"
-    artifacts = raw.get("artifacts", [])
-    if not isinstance(artifacts, list) or len(artifacts) > 50 or any(
-            not isinstance(a, str) or not a.strip() or "\x00" in a for a in artifacts):
-        raise ValueError("invalid artifacts")
+    raw_paths, verified_artifacts = verify_artifacts(raw.get("artifacts", []), allowed_roots=allowed_roots)
+    test_receipt = verify_test_receipt(
+        raw.get("test_receipt"),
+        allowed_roots=allowed_roots,
+        dispatched_at=task.get("dispatched_at"),
+        outcome=outcome,
+    )
     return dict(
         task_id=task["id"],
         dispatch_id=expected_dispatch,
@@ -75,7 +80,9 @@ def normalize_result(raw, *, task, actor, require_dispatch_id=False):
         progress=progress,
         done=done,
         next_step=next_step,
-        artifacts=[a.strip() for a in artifacts],
+        artifacts=raw_paths,
+        verified_artifacts=verified_artifacts,
+        test_receipt=test_receipt,
     )
 
 
@@ -260,9 +267,10 @@ class CLI:
 
 
 class Dispatcher:
-    def __init__(self, relay, adapters):
+    def __init__(self, relay, adapters, *, allowed_roots=None):
         self.relay = relay
         self.adapters = dict(adapters)
+        self.allowed_roots = list(allowed_roots) if allowed_roots else None
         for name in relay.members.candidates():
             self.resolve(name)
 
@@ -333,10 +341,13 @@ class Dispatcher:
             else:
                 raise ValueError("result payload required")
         receipt = normalize_result(result, task=task, actor=actor,
-                                   require_dispatch_id=require_dispatch_id)
+                                   require_dispatch_id=require_dispatch_id,
+                                   allowed_roots=self.allowed_roots)
         action = "deliver" if receipt["outcome"] == "deliver" else "pause"
+        evidence = dict(artifacts=receipt["verified_artifacts"], test_receipt=receipt["test_receipt"])
         updated = self.relay.change(task_id, actor, action,
                                     progress=receipt["progress"],
                                     done=receipt["done"],
-                                    next_step=receipt["next_step"])
+                                    next_step=receipt["next_step"],
+                                    evidence=evidence)
         return dict(task=updated, receipt=receipt)

@@ -253,7 +253,14 @@ class Studio:
                         collected = s.dispatcher.collect(
                             i, actor, d.get("result"), result_path=d.get("result_path"), user_key=self.key)
                         result["receipt"] = collected["receipt"]
-                    elif action in ("authorize","review","merge","pause","deliver","handoff","recover"):
+                    elif action == "merge":
+                        _, check = s.merge(
+                            i, actor, user_key=self.key,
+                            override_reason=d.get("override_reason", ""),
+                            require_evidence=bool(d.get("require_evidence", False)),
+                        )
+                        result["evidence_check"] = check
+                    elif action in ("authorize","review","pause","deliver","handoff","recover"):
                         r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
                                  ("reason","target","progress","done","next_step") if k in d})
                         if action in ("pause","deliver","handoff","recover"):

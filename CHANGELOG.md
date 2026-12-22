@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0 (2026-12-22)
+
+### Added
+- **Verifiable artifacts (`evidence.py`)**: Result collection now supports structured artifact entries (`{path, kind, sha256}`) and auto-verifies plain-string paths inside the station workspace, locking `sha256`, file size, and verification timestamp while rejecting path traversal, UNC paths, symlinks/junctions, missing files, and hash mismatches.
+- **Test receipt verification**: Result collection supports optional `test_receipt` (`command`, `exit_code`, `passed`, `failed`, `report_path`, `report_sha256`, `finished_at`), hashing report files and rejecting failing (`exit_code != 0` / `failed > 0`) or stale (`finished_at < dispatched_at`) receipts on `deliver`.
+- **Merge strong verification gate (`Station.merge`)**: `merge` re-hashes every verified artifact and test report on disk before closing a task, blocking merge if any file is missing or tampered with. Supports `require_evidence=True` with explicit audited `override_reason` persisted in `task["merge_audit"]`.
+- **UI & CLI evidence visibility**: `studio.js` renders an「产物与测试证据」section in task details (`sha256` prefix, size, test summary, and merge audit); `cli.py status` runs live read-only evidence re-verification and includes `evidence_check` in JSON and `--brief` output.
+- **Tests**: Added `test_v020.py` covering artifact hashing, tamper/deletion merge blocking, test receipt freshness/pass validation, `require_evidence` + `override_reason` audit, path traversal rejection, and CLI live status verification.
+
 ## v0.1.2 (2026-12-22)
 
 ### Fixed

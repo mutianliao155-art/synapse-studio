@@ -1,4 +1,4 @@
-# Synapse Studio (v0.1.2)
+# Synapse Studio (v0.2.0)
 
 [中文说明](README.md) | **English**
 
@@ -29,6 +29,7 @@ A lightweight, local-first, zero-dependency multi-Agent task ledger and controll
 3. **Standard Adapters & Verified Result Collection (`adapters.py`)**
    - Supports `mock`, `manual`, `file`, and `cli` adapters with a unique `dispatch_id` envelope recorded on active runs.
    - The `file` adapter writes `<dispatch_id>.task.json` into `data/deliveries/`. Collecting results via the UI or `action="collect"` reads `<dispatch_id>.result.json` (or pasted JSON) and strictly validates `task_id`, `dispatch_id`, path boundaries, and state transitions—rejecting stale receipts and path traversal.
+   - **Verifiable Artifacts & Merge Gate (`evidence.py`)**: Result payloads support structured `artifacts` (`{path, kind, sha256}`, backward-compatible with plain strings) and `test_receipt` (`command`, `exit_code`, `passed`, `failed`, `report_path`, `report_sha256`, `finished_at`). Collection hashes local in-workspace files and rejects failing or stale test receipts; `merge` re-verifies every registered artifact and test report on disk, blocking completion on missing or tampered files, and supports `require_evidence=True` with audited `override_reason`.
 4. **Controlled External CLI Runner (Disabled by Default)**
    - `cli` stays disabled unless the host explicitly configures a runner or provides a local private `config/cli_allowlist.private.json`.
    - Enforces explicit per-agent allowlists with absolute local executable paths and `argv` arrays, runs with `shell=False`, passes task JSON via `stdin`, and supports timeout termination. Non-zero exits, invalid JSON, or mismatched `dispatch_id` receipts safely transition the task back to `paused` with no automatic retry or merge. `*.private.json` files are excluded from exports and Git.

@@ -96,6 +96,22 @@ function render(){
 function historyOf(t){
  return t.coordinator_history.map(h=>'<p>'+esc(h.from+' → '+h.to+' · '+h.reason)+'<small>'+esc(h.time)+'</small></p>').join('')+t.checkpoints.map(c=>'<p>'+esc(c.actor+' · '+c.progress+'% · '+c.done)+'</p>').join('')
 }
+function evidenceOf(t){
+ const ev=t.evidence||{}, arts=ev.artifacts||[], tr=ev.test_receipt, ma=t.merge_audit
+ if(!arts.length&&!tr&&!ma)return ''
+ const evLabels={verified:'已校验',unverified:'未校验',missing:'缺失',mismatch:'已篡改',passed:'测试通过',failed:'测试失败',stale:'测试过期',tampered:'报告被篡改'}
+ let h='<h3 class="space">产物与测试证据</h3>'
+ if(arts.length){
+  h+=arts.map(a=>'<p><em>'+esc(evLabels[a.status]||a.status)+'</em> <code>'+esc(a.path)+'</code>'+(a.sha256?' <small>sha256:'+esc(a.sha256.slice(0,12))+(a.size!=null?' · '+a.size+'B':'')+'</small>':'')+'</p>').join('')
+ }
+ if(tr){
+  h+='<p><em>'+esc(evLabels[tr.status]||tr.status)+'</em> <code>'+esc(tr.command)+'</code> <small>exit='+esc(tr.exit_code)+' · '+esc(tr.passed)+' passed / '+esc(tr.failed)+' failed'+(tr.report_sha256?' · report:'+esc(tr.report_sha256.slice(0,12)):'')+'</small></p>'
+ }
+ if(ma){
+  h+='<p><small>完成审计：'+(ma.has_verified_evidence?'已核验产物 '+esc(ma.verified_artifacts)+' 项'+(ma.test_status?' · 测试 '+esc(ma.test_status):''):'无结构化产物')+(ma.override_reason?' · 人工豁免：'+esc(ma.override_reason):'')+'</small></p>'
+ }
+ return h
+}
 function detail(id,receipt){
  const t=s.tasks.find(t=>t.id===id),st=t.state,valid=active().includes(t.coordinator),isAsync=st==='running'&&(s.async_tasks||[]).includes(id)
  let body='<small>'+esc(t.project+' / '+t.coordinator+' / '+t.id)+'</small><div class="row">'+tag(st)+'<b>'+t.progress+'%</b></div><p>'+esc(t.done)+'</p><p>'+esc(t.next_step)+'</p>'
@@ -111,7 +127,7 @@ function detail(id,receipt){
  if(st==='awaiting_user')body+=primary('人工确认完成','merge',id)
  }
  if(st!=='merged'&&(!valid||['pending','paused','authorized'].includes(st)))body+=btn(valid?'交接协调者':'恢复任务',valid?'handoff':'recover',id)
- show(t.title,body+'</div><h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
+ show(t.title,body+'</div>'+evidenceOf(t)+'<h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
  openDetailId=id
 }
 document.addEventListener('input',e=>{
