@@ -1,0 +1,37 @@
+{
+  "agents": [
+    {
+      "name": "设计师",
+      "adapter": "manual",
+      "roles": [
+        "设计"
+      ],
+      "capabilities": [
+        "界面"
+      ],
+      "state": "active"
+    },
+    {
+      "name": "开发者",
+      "adapter": "mock",
+      "roles": [
+        "协调"
+      ],
+      "capabilities": [
+        "开发"
+      ],
+      "state": "active"
+    },
+    {
+      "name": "复核员",
+      "adapter": "file",
+      "roles": [
+        "审核"
+      ],
+      "capabilities": [
+        "测试"
+      ],
+      "state": "active"
+    }
+  ]
+}

@@ -1,0 +1,115 @@
+"""Offline task ledger. No provider, shell, network or repository access."""
+from registry import Registry
+import json
+import re
+import sqlite3
+import unicodedata
+from datetime import datetime, timezone
+from uuid import uuid4
+
+CONTINUE = re.compile(r'^(?:请(?:帮我)?|帮我)?(?:继续|接续|续接|接着|接手|恢复原任务|跟进原任务|resume\b|continue\b)', re.I)
+
+
+def normalized(title):
+    return ' '.join(unicodedata.normalize('NFKC', title).casefold().split())
+
+
+class Relay:
+    def __init__(self, members, user_key, path=":memory:"):
+        self.members = members if isinstance(members, Registry) else frozenset(members)
+        if not self.members or any(not x.strip() for x in self.members) or user_key is None:
+            raise ValueError("members and user key required")
+        self._key = user_key
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.execute("""CREATE TABLE IF NOT EXISTS relay_tasks(
+            id TEXT PRIMARY KEY, project TEXT, title_key TEXT, body TEXT,
+            UNIQUE(project,title_key))""")
+
+    def close(self):
+        self.db.close()
+
+    def resume(self, *, resume_id=None, project=None, query=""):
+        if resume_id is not None:
+            rows = self.db.execute("SELECT body FROM relay_tasks WHERE id=?", (resume_id,))
+        else:
+            term = CONTINUE.sub("", normalized(query)).strip()
+            rows = self.db.execute("SELECT body FROM relay_tasks WHERE instr(title_key,?)>0", (term,))
+        tasks = [json.loads(row[0]) for row in rows]
+        if project is not None:
+            tasks = [t for t in tasks if t["project"] == project]
+        if len(tasks) == 1:
+            return tasks[0]
+        return {"state": "needs_clarification" if tasks else "not_found",
+                "candidates": [{k: t[k] for k in ("id", "project", "title")} for t in tasks]}
+
+    def submit(self, actor, project, title):
+        if actor not in self.members or not project.strip() or not normalized(title):
+            raise ValueError("invalid request")
+        project = project.strip()
+        name = normalized(title)
+        if CONTINUE.match(name):
+            suffix = CONTINUE.sub("", name).strip()
+            if re.fullmatch("[0-9a-f]{32}", suffix):
+                return self.resume(project=project, resume_id=suffix)
+            return self.resume(project=project, query=name)
+        task = dict(id=uuid4().hex, project=project, title=title.strip(), coordinator=actor,
+                    state="pending", progress=0, done="", next_step="", checkpoints=[], coordinator_history=[])
+        self.db.execute("INSERT INTO relay_tasks VALUES(?,?,?,?) ON CONFLICT(project,title_key) DO NOTHING",
+                        (task["id"], project, name, json.dumps(task)))
+        row = self.db.execute("SELECT body FROM relay_tasks WHERE project=? AND title_key=?",
+                              (project, name)).fetchone()
+        return json.loads(row[0])
+
+    def change(self, task_id, actor, action, *, target=None, reason="", progress=None,
+               done="", next_step="", user_key=None):
+        """Serialize transitions. Authorization is modeled by the trusted offline driver."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            t = self.resume(resume_id=task_id)
+            if "id" not in t:
+                raise KeyError(task_id)
+            # Recovery is a user-only transition when the coordinator cannot act.
+            if action == "recover":
+                if user_key is not self._key or t["coordinator"] in self.members:
+                    raise PermissionError("recovery requires unavailable owner and user confirmation")
+                actor = t["coordinator"]
+                if t["state"] in ("running", "awaiting_user"):
+                    t["state"] = "paused"
+                action = "handoff"
+            elif actor not in self.members or actor != t["coordinator"]:
+                raise PermissionError("current coordinator required")
+            if action in ("authorize", "review", "merge") and user_key is not self._key:
+                raise PermissionError("explicit user confirmation required")
+            state = t["state"]
+            if action == "handoff" and state in ("pending", "paused", "authorized"):
+                reason = reason.strip()
+                if target not in self.members or actor == target or not 0 < len(reason) <= 160 or "\x00" in reason:
+                    raise ValueError("invalid handoff")
+                t["coordinator_history"].append({"from": actor, "to": target, "reason": reason,
+                                                "time": datetime.now(timezone.utc).isoformat()})
+                t.update(coordinator=target, state="pending")
+            elif action == "review" and state in ("pending","paused","authorized") and t["progress"] == 100:
+                t["state"] = "awaiting_user"
+            elif action == "authorize" and state in ("pending", "paused") and t["progress"] < 100:
+                t["state"] = "authorized"
+            elif action == "start" and state == "authorized" and t["progress"] < 100:
+                t["state"] = "running"
+            elif action in ("pause", "deliver") and state == "running":
+                if type(progress) is not int or not t["progress"] <= progress <= 100 or not done.strip():
+                    raise ValueError("invalid checkpoint")
+                if (action == "deliver") != (progress == 100) or (action == "pause" and not next_step.strip()):
+                    raise ValueError("invalid next step")
+                t["checkpoints"].append(dict(actor=actor, progress=progress, done=done, next_step=next_step))
+                t.update(progress=progress, done=done, next_step=next_step,
+                         state="paused" if action == "pause" else "awaiting_user")
+            elif action == "merge" and state == "awaiting_user":
+                t["state"] = "merged"
+            else:
+                raise ValueError(f"cannot {action} from {state}")
+            self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), task_id))
+            self.db.commit()
+            return t
+        except BaseException:
+            self.db.rollback()
+            raise
+

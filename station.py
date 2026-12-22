@@ -1,0 +1,242 @@
+"""One explicit directory per station. No global state, provider or shell."""
+import json
+import os
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
+
+from adapters import Dispatcher, Mock, Manual, File, CLI
+from registry import Registry, Agent
+from relay import Relay
+
+PROFILES = Path(__file__).resolve().parent / "profiles"
+
+
+def write_json(path, body):
+    payload = json.dumps(body, ensure_ascii=False, indent=2).encode("utf8")
+    f = NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(f.name)
+    try:
+        with f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def check_paths(root):
+    for name in ("config", "config/station.json", "data", "data/tasks.sqlite",
+                 "data/lock.sqlite", "data/deliveries", "backups", "exports"):
+        p = root / name
+        if p.is_symlink() or p.resolve() != p or (p.is_file() and p.stat().st_nlink > 1):
+            raise ValueError("redirected station path")
+
+
+class PersistentRegistry(Registry):
+    def __init__(self, body, path):
+        self.closed = False
+        self.path = None
+        self.identity = body["id"]
+        super().__init__(Agent(**row) for row in body["agents"])
+        if any(a.adapter not in ("mock","manual","file","cli") for a in self._items.values()):
+            raise ValueError("unknown adapter")
+        self._retired = set(body["retired"])
+        if self._retired.intersection(n.casefold() for n in self):
+            raise ValueError("retired identity")
+        self.path = path
+
+    def profile(self):
+        return {"agents": [asdict(a) for a in self._items.values()]}
+
+    def save(self):
+        if self.closed:
+            raise RuntimeError("closed station")
+        if not self._items:
+            raise ValueError("cannot remove last member")
+        if any(a.adapter not in ("mock","file","manual","cli") for a in self._items.values()):
+            raise ValueError("unknown adapter")
+        write_json(self.path, dict(self.profile(), id=self.identity, retired=sorted(self._retired), version=1))
+
+    def _update(self, operation, *args):
+        if self.path is None:
+            return operation(*args)
+        before = self._items.copy(), self._retired.copy()
+        try:
+            operation(*args)
+            self.save()
+        except BaseException:
+            self._items, self._retired = before
+            raise
+
+    def add(self, agent):
+        self._update(super().add, agent)
+
+    def edit(self, agent):
+        if agent.name not in self._items:
+            raise KeyError(agent.name)
+        self._update(self._items.__setitem__, agent.name, agent)
+
+    def remove(self, name):
+        self._update(super().remove, name)
+
+    def set_state(self, name, state):
+        self._update(super().set_state, name, state)
+
+
+def layout(root):
+    root = Path(root).resolve()
+    if any((p / "config/station.json").exists() for p in root.parents):
+        raise ValueError("nested station")
+    root.mkdir(parents=True, exist_ok=False)
+    for d in ("config", "data/deliveries", "backups", "exports"):
+        (root / d).mkdir(parents=True)
+    return root
+
+
+def verify(db, identity):
+    if db.execute("SELECT id FROM station").fetchall() != [(identity,)]:
+        raise ValueError("station identity mismatch")
+
+
+class Station:
+    @classmethod
+    def create(cls, root, profile=None):
+        reg = Registry.load(profile or PROFILES / "minimal.example.json")
+        if any(a.adapter not in ("mock","manual","file","cli") for a in reg._items.values()):
+            raise ValueError("unknown adapter")
+        root = layout(root)
+        identity = uuid4().hex
+        with closing(Relay(reg, object(), root / "data/tasks.sqlite")) as r:
+            r.db.execute("CREATE TABLE station(id TEXT PRIMARY KEY)")
+            r.db.execute("INSERT INTO station VALUES(?)", (identity,))
+        write_json(root / "config/station.json", dict(version=1, id=identity, retired=[],
+                   agents=[asdict(a) for a in reg._items.values()]))
+        return root
+
+    def __init__(self, root, user_key, *, inspect_only=False, expected_id=None):
+        location = Path(root).absolute()
+        self.root = location.resolve(strict=True)
+        if location.is_symlink() or getattr(location, "is_junction", lambda: False)():
+            raise ValueError("station root cannot be a link")
+        check_paths(self.root)
+        self.config = self.root / "config/station.json"
+        db = self.root / "data/tasks.sqlite"
+        if not self.config.is_file() or not db.is_file():
+            raise FileNotFoundError("incomplete station")
+        self.lock = sqlite3.connect(self.root / "data/lock.sqlite", timeout=0)
+        self.relay = None
+        try:
+            self.lock.execute("BEGIN IMMEDIATE")
+            body = read(self.config)
+            if body["version"] != 1:
+                raise ValueError("unsupported station version")
+            if expected_id is not None and body["id"] != expected_id:
+                raise ValueError("工作站身份已变化，请核实后通过打开已有工作站重新定位")
+            self.registry = PersistentRegistry(body, self.config)
+            with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as src:
+                verify(src, self.registry.identity)
+            if inspect_only:
+                self.reader = sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)
+                return
+            self.relay = Relay(self.registry, user_key, db)
+            self.dispatcher = Dispatcher(self.relay, dict(mock=Mock(), manual=Manual(), cli=CLI(),
+                                         file=File(self.root / "data/deliveries")))
+            self._reset_execution()
+        except BaseException:
+            self.close()
+            raise
+
+    def _reset_execution(self):
+        db = self.relay.db
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            for i, raw in db.execute("SELECT id,body FROM relay_tasks").fetchall():
+                t = json.loads(raw)
+                if t["state"] in ("authorized","running"):
+                    t["state"] = "paused"
+                    t["next_step"] = "重启后核对执行情况，再授权。" + t["next_step"]
+                    db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), i))
+
+    def export(self):
+        if self.registry.closed:
+            raise RuntimeError('closed station')
+        path = self.root / "exports" / (uuid4().hex + ".private.json")
+        write_json(path, self.registry.profile())
+        return path
+
+    def backup(self):
+        if self.registry.closed:
+            raise RuntimeError("closed station")
+        folder = self.root / "backups" / uuid4().hex
+        folder.mkdir()
+        with closing(sqlite3.connect(folder / "tasks.sqlite")) as dst:
+            (self.relay.db if self.relay else self.reader).backup(dst)
+        write_json(folder / "station.json", read(self.config))
+        return folder
+
+    @classmethod
+    def restore(cls, folder, root):
+        folder = Path(folder).resolve(strict=True)
+        body = read(folder / "station.json")
+        if body["version"] != 1:
+            raise ValueError("unsupported backup")
+        PersistentRegistry(body, None)
+        with closing(sqlite3.connect((folder/"tasks.sqlite").as_uri()+"?mode=ro", uri=True)) as src:
+            verify(src, body["id"])
+            if src.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError("invalid backup")
+            root = layout(root)
+            body["id"] = uuid4().hex
+            with closing(sqlite3.connect(root / "data/tasks.sqlite")) as dst:
+                src.backup(dst)
+                dst.execute("UPDATE station SET id=?", (body["id"],))
+                dst.commit()
+            write_json(root / "config/station.json", body)
+            return root
+
+    def close(self):
+        if hasattr(self, "registry"):
+            self.registry.closed = True
+        if self.relay:
+            self.relay.close()
+        if hasattr(self, "reader"):
+            self.reader.close()
+        self.lock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Offline Synapse Studio station")
+    parser.add_argument("action", choices=("init","status","export","backup","restore"))
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--source", type=Path)
+    args = parser.parse_args()
+    if args.action == "init":
+        print(Station.create(args.root, args.source))
+    elif args.action == "restore":
+        if not args.source:
+            parser.error("restore requires --source")
+        print(Station.restore(args.source, args.root))
+    else:
+        with Station(args.root, object(), inspect_only=True) as station:
+            if args.action == "status":
+                print(station.registry.identity, station.registry.candidates(),
+                      station.reader.execute("SELECT COUNT(*) FROM relay_tasks").fetchone()[0])
+            elif args.action == "backup":
+                print(station.backup())
+            else:
+                print(station.export())

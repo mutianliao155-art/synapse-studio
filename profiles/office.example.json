@@ -1,0 +1,48 @@
+{
+  "agents": [
+    {
+      "name": "Planner",
+      "adapter": "manual",
+      "roles": [
+        "协调"
+      ],
+      "capabilities": [
+        "规划"
+      ],
+      "state": "active"
+    },
+    {
+      "name": "Builder",
+      "adapter": "file",
+      "roles": [
+        "开发"
+      ],
+      "capabilities": [
+        "开发"
+      ],
+      "state": "active"
+    },
+    {
+      "name": "Audit",
+      "adapter": "mock",
+      "roles": [
+        "审核"
+      ],
+      "capabilities": [
+        "测试"
+      ],
+      "state": "active"
+    },
+    {
+      "name": "Local",
+      "adapter": "cli",
+      "roles": [
+        "开发"
+      ],
+      "capabilities": [
+        "开发"
+      ],
+      "state": "disabled"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "agents": [
+    {
+      "name": "A",
+      "adapter": "mock",
+      "roles": [
+        "协调"
+      ],
+      "capabilities": [
+        "开发"
+      ],
+      "state": "active"
+    },
+    {
+      "name": "B",
+      "adapter": "mock",
+      "roles": [
+        "协调"
+      ],
+      "capabilities": [
+        "测试"
+      ],
+      "state": "active"
+    }
+  ]
+}

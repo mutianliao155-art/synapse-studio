@@ -1,0 +1,239 @@
+"""Synapse Studio desktop browser host. Run in one local process."""
+import argparse
+from discovery import discover
+import json
+import secrets
+import tempfile
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from station import Station, Agent, PROFILES, write_json, read
+
+HERE = Path(__file__).resolve().parent
+
+
+class Studio:
+    def __init__(self, home):
+        self.home = Path(home).resolve()
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.history = self.home / "recent.private.json"
+        self.warning = ""
+        self.ids = {}
+        try:
+            records = read(self.history) if self.history.exists() else []
+            for item in records:
+                if isinstance(item, str):
+                    self.ids[item] = None
+                else:
+                    path = Path(item["path"])
+                    if not path.is_absolute():
+                        if path.anchor or ".." in path.parts:
+                            continue
+                        path = self.home / path
+                    self.ids[str(path)] = item["id"]
+        except (OSError, ValueError, KeyError, TypeError):
+            self.warning = "最近列表不可读，请手动打开工作站"
+        self.recent = list(self.ids)
+        self.key = object()
+        self.s = self.tmp = None
+        self.version = 0
+        self.quit = False
+
+    def close(self):
+        if self.s:
+            self.s.close()
+            self.s = None
+        if self.tmp:
+            self.tmp.cleanup()
+            self.tmp = None
+
+    def switch(self, action, d):
+        tmp = None
+        if action == 'demo':
+            tmp = tempfile.TemporaryDirectory()
+            root = Station.create(Path(tmp.name)/"体验工坊", PROFILES/"personal.example.json")
+        else:
+            path = d["path"].strip()
+            if not path or not Path(path).is_absolute():
+                raise ValueError("请输入完整工作站路径")
+            root = Path(path)
+            if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+                raise ValueError("请选择实际工作站目录")
+            root = root.resolve()
+            if self.tmp and root.is_relative_to(Path(self.tmp.name).resolve()):
+                raise ValueError("请在体验目录之外选择持久工作站")
+            if self.s and root == self.s.root:
+                raise ValueError("已打开该工作站")
+            if action == 'create':
+                profile = d["profile"]
+                if profile not in ("minimal","personal","office","import"):
+                    raise ValueError("未知模板")
+                source = Path(d["source"]) if profile == "import" else PROFILES/(profile+".example.json")
+                Station.create(root,source)
+            if action == 'restore':
+                Station.restore(d["source"],root)
+        expected = None
+        if action == "recent":
+            expected = self.ids.get(str(root))
+            if not expected or not root.is_dir():
+                raise ValueError("旧记录或路径失效，请通过打开已有工作站重新定位")
+        station = Station(root,self.key,expected_id=expected)
+        try:
+            if tmp:
+                r = station.relay
+                for title,agent,n in [("整理首页交互反馈","开发者",60),("复核发布说明","复核员",100),("绘制导航图标","设计师",0)]:
+                    i = r.submit(agent,"示例项目",title)["id"]
+                    if n:
+                        r.change(i,agent,"authorize",user_key=self.key)
+                        r.change(i,agent,"start")
+                        r.change(i,agent,"deliver" if n==100 else "pause",progress=n,
+                                 done="完成首轮检查",next_step="" if n==100 else "核对窄屏布局")
+            else:
+                recent = [str(root)] + [p for p in self.recent if p != str(root)]
+                self.ids[str(root)] = station.registry.identity
+                rows = []
+                for entry in recent[:12]:
+                    path = Path(entry)
+                    if path.is_relative_to(self.home):
+                        path = path.relative_to(self.home)
+                    rows.append({"path":str(path), "id":self.ids[entry]})
+                try:
+                    write_json(self.history,rows)
+                    self.warning = ""
+                except OSError:
+                    self.warning = "工作站已切换，但最近列表无法写入"
+                self.recent = recent[:12]
+        except Exception:
+            station.close()
+            raise
+        self.close()
+        self.s,self.tmp = station,tmp
+
+    def state(self):
+        data = dict(warning=self.warning, version=self.version, recent=self.recent, home=str(self.home),
+                    demo=bool(self.tmp), profiles=["minimal","personal","office"])
+        if self.s:
+            s = self.s
+            tasks = [json.loads(row[0]) for row in s.relay.db.execute(
+                "SELECT body FROM relay_tasks ORDER BY rowid DESC")]
+            data.update(root=str(s.root),identity=s.registry.identity,tasks=tasks,
+                        agents=s.registry.profile()["agents"])
+        return data
+
+    def run(self,d):
+        action = d["action"]
+        if action == "view":
+            return self.state()
+        if d["version"] != self.version:
+            raise ValueError("工作站已变化，请刷新页面后重试")
+        if action == "scan":
+            return {"report":discover()}
+        self.version += 1
+        result = {}
+        if action == "quit":
+            self.quit = True
+        elif action in ("create","open","recent","restore","demo"):
+            self.switch(action,d)
+        else:
+            s = self.s
+            reg,r = s.registry,s.relay
+            if action in ("export","backup"):
+                result["output"] = str(getattr(s,action)())
+            elif action == "add":
+                reg.add(Agent(d["name"].strip(),d["adapter"],d["roles"],d["capabilities"]))
+            elif action == "edit":
+                if any(t["coordinator"] == d["name"] and t["state"] in ("authorized","running")
+                       for t in self.state()["tasks"]) and reg._items[d["name"]].adapter != d["adapter"]:
+                    raise ValueError("先暂停任务，再更换适配器")
+                reg.edit(Agent(d["name"],d["adapter"],d["roles"],d["capabilities"],d["state"]))
+            elif action == "remove":
+                reg.remove(d["name"])
+            elif action == "submit":
+                task = r.submit(d["actor"],d["project"],d["title"])
+                if "id" not in task:
+                    result["candidates"] = task["candidates"]
+                else:
+                    result["selected"] = task["id"]
+            else:
+                i = d["id"]
+                task = r.resume(resume_id=i)
+                actor = task["coordinator"]
+                result["selected"] = i
+                if action == "dispatch":
+                    result["receipt"] = s.dispatcher.dispatch(i,actor,user_key=self.key)
+                elif action in ("authorize","review","merge","pause","deliver","handoff","recover"):
+                    r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
+                             ("reason","target","progress","done","next_step") if k in d})
+                else:
+                    raise ValueError("未知操作")
+        return dict(self.state(),**result)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def send(self,raw,mime,status=200):
+        self.send_response(status)
+        self.send_header("Content-Type",mime)
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Security-Policy","default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Length",str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        files = {"/discover.js":("discover.js","text/javascript"),"/":("index.html","text/html; charset=utf-8"),"/logo.svg":("logo.svg","image/svg+xml"),
+                 "/studio.css":("studio.css","text/css"),"/studio.js":("studio.js","text/javascript")}
+        if self.path not in files or self.headers.get("Host") != self.server.address:
+            return self.send_error(404)
+        file,mime = files[self.path]
+        self.send((HERE/file).read_bytes(),mime)
+
+    def do_POST(self):
+        if (self.path != "/api" or self.headers.get("Host") != self.server.address or
+            self.headers.get("Origin") != "http://"+self.server.address or
+            self.headers.get("X-Session") != self.server.token):
+            return self.send_error(403)
+        app = self.server.app
+        try:
+            length = int(self.headers["Content-Length"])
+            if not 0 < length < 131072:
+                raise ValueError("请求过大")
+            result = app.run(json.loads(self.rfile.read(length)))
+        except Exception as exc:
+            result = dict(app.state(),error=str(exc))
+        self.send(json.dumps(result).encode(),"application/json")
+
+
+class Server(HTTPServer):
+    allow_reuse_address = False
+
+    def get_request(self):
+        sock,addr = super().get_request()
+        sock.settimeout(2)
+        return sock,addr
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--home",type=Path,default=Path.home()/"Synapse Studio P6.1")
+    p.add_argument("--headless",action="store_true")
+    args = p.parse_args()
+    with Server(("127.0.0.1",0), Handler) as server:
+        server.app = Studio(args.home)
+        server.token = secrets.token_urlsafe(32)
+        server.address = "127.0.0.1:"+str(server.server_port)
+        url = "http://"+server.address+"/#"+server.token
+        print(url,flush=True)
+        if not args.headless:
+            webbrowser.open(url)
+        try:
+            while not server.app.quit:
+                server.handle_request()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.app.close()
+
