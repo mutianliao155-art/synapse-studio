@@ -2,12 +2,14 @@
 import argparse
 from discovery import discover
 import json
+import queue
 import secrets
 import tempfile
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from adapters import CLI
@@ -15,6 +17,60 @@ from scheduler import DagDispatcher
 from station import Station, Agent, PROFILES, write_json, read
 
 HERE = Path(__file__).resolve().parent
+
+
+class EventBus:
+    MAX_SUBSCRIBERS = 32
+    QUEUE_MAXSIZE = 64
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._subs = set()
+        self._closed = False
+
+    def subscribe(self):
+        with self._lock:
+            if self._closed or len(self._subs) >= self.MAX_SUBSCRIBERS:
+                return None
+            q = queue.Queue(maxsize=self.QUEUE_MAXSIZE)
+            self._subs.add(q)
+            return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            self._subs.discard(q)
+
+    def publish(self, event):
+        with self._lock:
+            if self._closed:
+                return
+            for q in list(self._subs):
+                try:
+                    q.put_nowait(event)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(event)
+                    except queue.Full:
+                        pass
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for q in list(self._subs):
+                while True:
+                    try:
+                        q.put_nowait(None)
+                        break
+                    except queue.Full:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+            self._subs.clear()
 
 
 class Studio:
@@ -47,12 +103,68 @@ class Studio:
         self._lock = threading.RLock()
         self._async_dispatches = {}
         self._live_workers = {}
+        self.events = EventBus()
+        self._db_data_version = None
 
-    def _bump_version(self):
+    def _attention_count(self):
+        with self._lock:
+            if not self.s or self.s.registry.closed:
+                return 0
+            try:
+                rows = self.s.relay.db.execute("SELECT body FROM relay_tasks").fetchall()
+            except Exception:
+                return 0
+            cnt = 0
+            for (body,) in rows:
+                try:
+                    t = json.loads(body)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(t, dict) and not t.get("archived") and (
+                    t.get("state") == "awaiting_user" or t.get("plan_status") == "converged"
+                ):
+                    cnt += 1
+            return cnt
+
+    def sse_snapshot(self):
+        with self._lock:
+            return {
+                "type": "connected",
+                "version": self.version,
+                "attention": self._attention_count(),
+            }
+
+    def _bump_version(self, reason="change", task_id=""):
         with self._lock:
             self.version += 1
+            ver = self.version
+            att = self._attention_count()
+        self.events.publish({
+            "type": "state_changed",
+            "version": ver,
+            "reason": reason,
+            "task_id": task_id,
+            "attention": att,
+        })
 
-    def close(self):
+    def check_external_changes(self):
+        with self._lock:
+            if not self.s or self.s.registry.closed:
+                return False
+            try:
+                dv = self.s.relay.db.execute("PRAGMA data_version").fetchone()[0]
+            except Exception:
+                return False
+            if self._db_data_version is None:
+                self._db_data_version = dv
+                return False
+            if dv != self._db_data_version:
+                self._db_data_version = dv
+                self._bump_version(reason="external")
+                return True
+            return False
+
+    def _close_station(self):
         if self.dag is not None:
             self.dag.close()
             self.dag = None
@@ -63,12 +175,17 @@ class Studio:
             w["thread"].join(1.5)
         self._async_dispatches.clear()
         self._live_workers.clear()
+        self._db_data_version = None
         if self.s:
             self.s.close()
             self.s = None
         if self.tmp:
             self.tmp.cleanup()
             self.tmp = None
+
+    def close(self):
+        self.events.close()
+        self._close_station()
 
     def switch(self, action, d):
         tmp = None
@@ -129,8 +246,12 @@ class Studio:
         except Exception:
             station.close()
             raise
-        self.close()
+        self._close_station()
         self.s, self.tmp = station, tmp
+        try:
+            self._db_data_version = station.relay.db.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:
+            self._db_data_version = None
         self.dag = DagDispatcher(
             station, self.key, lock=self._lock, on_change=self._bump_version,
             is_task_live=self._is_live_worker,
@@ -206,7 +327,7 @@ class Studio:
                                         done=f"CLI 派发异常：{exc}",
                                         next_step="核对外部 CLI 状态后再重新授权",
                                     )
-                                    self.version += 1
+                                    self._bump_version(reason="async_error", task_id=task_id)
                             except Exception:
                                 pass
                         return
@@ -221,7 +342,7 @@ class Studio:
                             station.dispatcher.finalize_dispatch(
                                 task_id, actor, cur, dispatch_id, res, user_key=self.key
                             )
-                            self.version += 1
+                            self._bump_version(reason="async_done", task_id=task_id)
                         except Exception:
                             pass
                 finally:
@@ -272,6 +393,7 @@ class Studio:
             result = {}
             if action == "quit":
                 self.quit = True
+                self.events.close()
             elif action in ("create","open","recent","restore","demo"):
                 self.switch(action,d)
             else:
@@ -308,7 +430,7 @@ class Studio:
                                 result["receipt"] = s.dispatcher.dispatch(i,actor,user_key=self.key)
                             except Exception:
                                 if r.resume(resume_id=i).get("state") != task["state"]:
-                                    self.version += 1
+                                    self._bump_version(reason="dispatch_error", task_id=i)
                                 raise
                     elif action == "collect":
                         collected = s.dispatcher.collect(
@@ -359,7 +481,7 @@ class Studio:
                             self._cancel_worker(i)
                     else:
                         raise ValueError("未知操作")
-            self.version += 1
+            self._bump_version(reason=action, task_id=str(result.get("selected", d.get("id", ""))))
             return dict(self.state(),**result)
 
 
@@ -376,12 +498,59 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _handle_sse(self, parsed):
+        if self.headers.get("Host") != self.server.address:
+            return self.send_error(403)
+        qs = parse_qs(parsed.query)
+        tok = (qs.get("session") or [""])[0] or (self.headers.get("X-Session") or "")
+        if not tok or not secrets.compare_digest(tok, self.server.token):
+            return self.send_error(403)
+        app = self.server.app
+        q = app.events.subscribe()
+        if q is None:
+            return self.send_error(503, "Too many event streams")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            init_ev = app.sse_snapshot()
+            self.wfile.write(f"event: connected\ndata: {json.dumps(init_ev)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            idle_ticks = 0
+            while not app.quit:
+                try:
+                    ev = q.get(timeout=2.0)
+                except queue.Empty:
+                    idle_ticks += 1
+                    app.check_external_changes()
+                    if idle_ticks >= 10:
+                        idle_ticks = 0
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                idle_ticks = 0
+                ev_type = ev.get("type", "message")
+                self.wfile.write(f"event: {ev_type}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            pass
+        finally:
+            app.events.unsubscribe(q)
+
     def do_GET(self):
+        parsed = urlsplit(self.path)
+        if parsed.path == "/api/events":
+            return self._handle_sse(parsed)
         files = {"/discover.js":("discover.js","text/javascript"),"/":("index.html","text/html; charset=utf-8"),"/logo.svg":("logo.svg","image/svg+xml"),
                  "/studio.css":("studio.css","text/css"),"/studio.js":("studio.js","text/javascript")}
-        if self.path not in files or self.headers.get("Host") != self.server.address:
+        if parsed.path not in files or self.headers.get("Host") != self.server.address:
             return self.send_error(404)
-        file,mime = files[self.path]
+        file,mime = files[parsed.path]
         self.send((HERE/file).read_bytes(),mime)
 
     def do_POST(self):

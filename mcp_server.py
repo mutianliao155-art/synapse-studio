@@ -6,9 +6,14 @@ Hard safety boundary:
 - NEVER exposes approve_plan, authorize, merge, abort, pause_plan, recover,
   or any arbitrary shell/file write primitives.
 """
+import datetime
 import json
 import os
+import re
+import secrets
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from evidence import revalidate_evidence
@@ -16,7 +21,7 @@ from station import Station
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "0.4.2"
+SERVER_VERSION = "0.5.0"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",
@@ -331,6 +336,188 @@ def _call_tool(station_dir: Path, name: str, arguments: dict) -> dict:
         }
 
 
+RESOURCE_DEFS = [
+    {
+        "uri": "synapse://station/summary",
+        "name": "Station Summary",
+        "description": "Read-only overview of station identity, active agents, and pending approval count.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "synapse://tasks/pending_approval",
+        "name": "Pending Approval Tasks",
+        "description": "Read-only list of tasks currently awaiting human confirmation or plan approval.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "synapse://tasks/active",
+        "name": "Active Tasks",
+        "description": "Read-only list of non-archived, non-merged tasks in the station.",
+        "mimeType": "application/json",
+    },
+]
+
+RESOURCE_TEMPLATES = [
+    {
+        "uriTemplate": "synapse://task/{task_id}/brief",
+        "name": "Task Handoff Brief",
+        "description": "Read-only task snapshot, discussion summary, and live evidence validation.",
+        "mimeType": "application/json",
+    },
+]
+
+PROMPT_DEFS = [
+    {
+        "name": "handoff_brief",
+        "description": "Generate a structured read-only handoff brief for continuing a task cleanly.",
+        "arguments": [
+            {"name": "task_id", "description": "Full task ID or unambiguous hex prefix.", "required": True},
+        ],
+    },
+    {
+        "name": "readonly_review",
+        "description": "Generate a strict read-only independent verification checklist for a task.",
+        "arguments": [
+            {"name": "task_id", "description": "Full task ID or unambiguous hex prefix.", "required": True},
+        ],
+    },
+]
+
+_TASK_BRIEF_URI_RE = re.compile(r"^synapse://task/([0-9a-fA-F]{4,32})/brief$")
+
+
+def _read_resource(station_dir: Path, uri: str) -> dict:
+    if not isinstance(uri, str) or not uri.strip():
+        raise ValueError("uri must be a non-empty string")
+    uri = uri.strip()
+    with Station(station_dir, object(), inspect_only=True) as st:
+        tasks = _load_tasks(st.reader)
+        if uri == "synapse://station/summary":
+            by_state = {}
+            pending_approval = 0
+            active_count = 0
+            for t in tasks:
+                if t.get("archived"):
+                    continue
+                st_name = t.get("state", "pending")
+                by_state[st_name] = by_state.get(st_name, 0) + 1
+                if st_name != "merged":
+                    active_count += 1
+                if st_name == "awaiting_user" or t.get("plan_status") == "converged":
+                    pending_approval += 1
+            payload = {
+                "station_id": st.registry.identity,
+                "agents": st.registry.candidates(),
+                "total_tasks": len(tasks),
+                "active_tasks": active_count,
+                "pending_approval_count": pending_approval,
+                "by_state": by_state,
+            }
+        elif uri == "synapse://tasks/pending_approval":
+            all_hits = [
+                {
+                    "id": t["id"],
+                    "project": t["project"],
+                    "title": t["title"],
+                    "coordinator": t["coordinator"],
+                    "state": t["state"],
+                    "plan_status": t.get("plan_status", "none"),
+                    "progress": t["progress"],
+                    "next_step": t.get("next_step", ""),
+                }
+                for t in tasks
+                if not t.get("archived") and (t.get("state") == "awaiting_user" or t.get("plan_status") == "converged")
+            ]
+            hits = all_hits[:MAX_TASK_LIST]
+            payload = {"station_id": st.registry.identity, "count": len(hits), "total": len(all_hits), "tasks": hits}
+        elif uri == "synapse://tasks/active":
+            all_hits = [
+                {
+                    "id": t["id"],
+                    "project": t["project"],
+                    "title": t["title"],
+                    "coordinator": t["coordinator"],
+                    "state": t["state"],
+                    "plan_status": t.get("plan_status", "none"),
+                    "progress": t["progress"],
+                    "next_step": t.get("next_step", ""),
+                }
+                for t in tasks
+                if not t.get("archived") and t.get("state") != "merged"
+            ]
+            hits = all_hits[:MAX_TASK_LIST]
+            payload = {"station_id": st.registry.identity, "count": len(hits), "total": len(all_hits), "tasks": hits}
+        else:
+            m = _TASK_BRIEF_URI_RE.match(uri)
+            if not m:
+                raise ValueError(f"unsupported resource URI: {uri}")
+            hit = _resolve_by_id(tasks, m.group(1))
+            ev_check = revalidate_evidence(hit, allowed_roots=[st.root])
+            payload = {
+                "station_id": st.registry.identity,
+                "task": hit,
+                "evidence_check": ev_check,
+            }
+    return {
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": json.dumps(payload, ensure_ascii=False, indent=2),
+            }
+        ]
+    }
+
+
+def _get_prompt(station_dir: Path, name: str, arguments) -> dict:
+    if not isinstance(name, str) or name not in ("handoff_brief", "readonly_review"):
+        raise ValueError(f"unknown prompt: {name}")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError("arguments must be an object")
+    task_id = arguments.get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("task_id argument is required")
+    with Station(station_dir, object(), inspect_only=True) as st:
+        tasks = _load_tasks(st.reader)
+        hit = _resolve_by_id(tasks, task_id)
+        ev_check = revalidate_evidence(hit, allowed_roots=[st.root])
+        disc = hit.get("discussion") or []
+    summary_lines = [
+        f"Task ID: {hit['id']}",
+        f"Project: {hit['project']}",
+        f"Title: {hit['title']}",
+        f"Coordinator: {hit['coordinator']}",
+        f"State: {hit['state']} ({hit['progress']}%)",
+        f"Plan Status: {hit.get('plan_status', 'none')}",
+        f"Done: {hit.get('done') or 'N/A'}",
+        f"Next Step: {hit.get('next_step') or 'N/A'}",
+        f"Evidence OK: {ev_check.get('ok')} (issues: {ev_check.get('issues') or []})",
+        f"Discussion Entries: {len(disc)}",
+    ]
+    body = "\n".join(summary_lines)
+    if name == "handoff_brief":
+        text = (
+            "Continue this Synapse Studio task from its verified checkpoint. "
+            "Do not bypass human approval gates.\n\n" + body
+        )
+        desc = "Structured handoff brief for continuing a task."
+    else:
+        text = (
+            "Perform a strict read-only independent verification of this Synapse Studio task. "
+            "Do NOT modify repository files, commit, tag, or publish. Verify evidence hashes, "
+            "test receipts, and acceptance criteria.\n\n" + body
+        )
+        desc = "Read-only independent verification prompt."
+    return {
+        "description": desc,
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": text}},
+        ],
+    }
+
+
 def _rpc_error(req_id, code, message):
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": str(message)}}
 
@@ -372,13 +559,33 @@ def handle_request(station_dir: Path, msg):
     if method == "initialize":
         return _rpc_result(req_id, {
             "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
         })
     if method == "ping":
         return _rpc_result(req_id, {})
     if method == "tools/list":
         return _rpc_result(req_id, {"tools": TOOL_DEFS})
+    if method == "resources/list":
+        return _rpc_result(req_id, {"resources": RESOURCE_DEFS})
+    if method == "resources/templates/list":
+        return _rpc_result(req_id, {"resourceTemplates": RESOURCE_TEMPLATES})
+    if method == "resources/read":
+        if not isinstance(params, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: expected object")
+        try:
+            return _rpc_result(req_id, _read_resource(station_dir, params.get("uri")))
+        except (ValueError, KeyError) as exc:
+            return _rpc_error(req_id, -32602, f"Invalid params: {exc}")
+    if method == "prompts/list":
+        return _rpc_result(req_id, {"prompts": PROMPT_DEFS})
+    if method == "prompts/get":
+        if not isinstance(params, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: expected object")
+        try:
+            return _rpc_result(req_id, _get_prompt(station_dir, params.get("name"), params.get("arguments")))
+        except (ValueError, KeyError) as exc:
+            return _rpc_error(req_id, -32602, f"Invalid params: {exc}")
     if method == "tools/call":
         if not isinstance(params, dict):
             return _rpc_error(req_id, -32602, "Invalid params: expected object")
@@ -416,6 +623,120 @@ def build_mcp_config(station_dir: str | Path, *, python_exe: str | None = None, 
                 "env": {"PYTHONUTF8": "1"},
             }
         }
+    }
+
+
+def default_client_config_path(client: str) -> Path:
+    home = Path.home()
+    if client == "claude":
+        if os.name == "nt":
+            base = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+            return base / "Claude" / "claude_desktop_config.json"
+        if sys.platform == "darwin":
+            return home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+        return home / ".config" / "Claude" / "claude_desktop_config.json"
+    if client == "cursor":
+        return home / ".cursor" / "mcp.json"
+    raise ValueError("--config-path is required for generic client")
+
+
+def _assert_no_symlink_target(path: Path) -> None:
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        raise ValueError(f"refusing to write through symlink: {path}")
+
+
+def install_mcp_config(
+    station_dir: str | Path,
+    *,
+    client: str = "generic",
+    config_path: str | Path | None = None,
+    apply: bool = False,
+    python_exe: str | None = None,
+    cli_path: str | None = None,
+) -> dict:
+    if client not in ("claude", "cursor", "generic"):
+        raise ValueError(f"unsupported client: {client}")
+    if config_path is not None and str(config_path).strip():
+        raw_path = Path(str(config_path).strip())
+        if ".." in raw_path.parts:
+            raise ValueError("path traversal ('..') is not allowed in config_path")
+        target = Path(os.path.abspath(raw_path))
+    else:
+        target = Path(os.path.abspath(default_client_config_path(client)))
+
+    _assert_no_symlink_target(target)
+    if target.exists() and target.is_dir():
+        raise ValueError(f"config path is a directory: {target}")
+
+    existing = {}
+    if target.exists():
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"existing config is not valid UTF-8 JSON: {exc}") from exc
+        if raw_text.strip():
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"existing config is not valid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("existing config root must be a JSON object")
+            existing = parsed
+
+    servers = existing.get("mcpServers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        raise ValueError("existing config 'mcpServers' must be a JSON object")
+
+    snippet = build_mcp_config(station_dir, python_exe=python_exe, cli_path=cli_path)
+    merged = dict(existing)
+    merged_servers = dict(servers)
+    preserved = sorted(k for k in merged_servers if k != SERVER_NAME)
+    merged_servers[SERVER_NAME] = snippet["mcpServers"][SERVER_NAME]
+    merged["mcpServers"] = merged_servers
+
+    backup_path = None
+    if apply:
+        _assert_no_symlink_target(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+            raw_bytes = target.read_bytes()
+            for _ in range(16):
+                candidate = target.with_name(f"{target.name}.bak.{ts}.{secrets.token_hex(3)}")
+                try:
+                    bfd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    continue
+                with os.fdopen(bfd, "wb") as bfh:
+                    bfh.write(raw_bytes)
+                backup_path = str(candidate)
+                break
+            else:
+                raise OSError("failed to allocate unique backup file")
+        fd, tmp_name = tempfile.mkstemp(prefix=".synapse_mcp_", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(merged, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+            _assert_no_symlink_target(target)
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    return {
+        "applied": bool(apply),
+        "client": client,
+        "config_path": str(target),
+        "backup_path": backup_path,
+        "server_name": SERVER_NAME,
+        "preserved_servers": preserved,
+        "config": merged,
     }
 
 

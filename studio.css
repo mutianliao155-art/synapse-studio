@@ -21,3 +21,7 @@ dialog .person{padding:10px 0}dialog .person .link{padding:3px}dialog .person em
 .dag-awaiting_user rect,.dag-paused rect{fill:#fffbeb;stroke:#d97706}.dag-awaiting_user .dag-dot,.dag-paused .dag-dot{fill:#d97706}
 .dag-authorized rect{fill:#eff6ff;stroke:#3b82f6}.dag-authorized .dag-dot{fill:#3b82f6}
 .dag-row-hit{background:#e4f6f1 !important;transition:background .2s}
+.attention-btn{background:#fff3db;border-color:#f59e0b;color:#91510a}
+.attention-btn.is-on{background:#d97706;border-color:#d97706;color:#fff}
+.notify-btn{color:var(--soft)}
+.notify-btn.is-on{background:#e4f6f1;border-color:#0f766e;color:#0f766e}

@@ -1,5 +1,80 @@
 const $=s=>document.querySelector(s), main=$('main'), modal=$('dialog'), token=location.hash.slice(1)
-let s={}, page=0, timer, pollTimer, pollSeq=0, pollInFlight=false, openDetailId=null, showArchived=false, busy=false
+let s={}, page=0, timer, pollTimer, pollSeq=0, pollInFlight=false, openDetailId=null, showArchived=false, onlyAttention=false, busy=false, es=null, sseDebounce=null, sseRetryTimer=null, sseTargetVer=0, seenInit=false
+let notifyOn=(()=>{try{return localStorage.getItem('synapse_notify')==='1'}catch(_){return false}})()
+const notifiedKeys=new Set()
+const needsAttention=t=>Boolean(t&&!t.archived&&(t.state==='awaiting_user'||t.plan_status==='converged'))
+function maybeNotify(list){
+ const items=(list||[]).filter(needsAttention)
+ const currentKeys=new Set(items.map(t=>t.id+':'+t.state+':'+(t.plan_status||'')))
+ for(const k of Array.from(notifiedKeys))if(!currentKeys.has(k))notifiedKeys.delete(k)
+ if(!seenInit){currentKeys.forEach(k=>notifiedKeys.add(k));seenInit=true;return}
+ if(!notifyOn||typeof Notification==='undefined'||Notification.permission!=='granted')return
+ for(const t of items){
+  const k=t.id+':'+t.state+':'+(t.plan_status||'')
+  if(notifiedKeys.has(k))continue
+  notifiedKeys.add(k)
+  try{new Notification('Synapse Studio 待你拍板',{body:t.project+' · '+t.title})}catch(_){}
+ }
+}
+function scheduleSseCatchup(){
+ if(busy||pollInFlight||sseDebounce)return
+ if(sseTargetVer&&sseTargetVer>s.version){
+  sseDebounce=setTimeout(()=>{
+   sseDebounce=null
+   if(busy||pollInFlight||(sseTargetVer&&sseTargetVer<=s.version))return
+   refreshState()
+  },120)
+ }
+}
+async function refreshState(){
+ if(busy||pollInFlight)return
+ pollInFlight=true
+ const mySeq=pollSeq
+ const ctl=new AbortController(), abortTimer=setTimeout(()=>ctl.abort(),15000)
+ try{
+  const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({action:'view',version:s.version}),signal:ctl.signal})
+  if(!res.ok||mySeq!==pollSeq)return
+  const r=await res.json()
+  if(mySeq!==pollSeq)return
+  if(r.version>s.version){
+   const keepId=modal.open&&!modal.querySelector('form')?openDetailId:null
+   s=r
+   maybeNotify(r.tasks)
+   render()
+   if(keepId&&s.tasks?.some(t=>t.id===keepId))detail(keepId)
+  }else if(r.version===s.version&&!(r.async_tasks||[]).some(id=>r.tasks?.some(t=>t.id===id&&t.state==='running'))&&!(r.dag_active||[]).length&&pollTimer){
+   clearInterval(pollTimer);pollTimer=null
+  }
+ }catch(_){}
+ finally{clearTimeout(abortTimer);pollInFlight=false;scheduleSseCatchup()}
+}
+function disconnectEvents(){
+ clearTimeout(sseDebounce);sseDebounce=null
+ clearTimeout(sseRetryTimer);sseRetryTimer=null
+ if(es){try{es.close()}catch(_){}es=null}
+}
+function connectEvents(){
+ if(!s.root||typeof EventSource==='undefined'){disconnectEvents();return}
+ if(es)return
+ try{
+  es=new EventSource('/api/events?session='+encodeURIComponent(token))
+  es.addEventListener('state_changed',e=>{
+   let d={};try{d=JSON.parse(e.data||'{}')}catch(_){}
+   const v=Number(d.version||0)
+   if(v&&v<=s.version)return
+   if(v>sseTargetVer)sseTargetVer=v
+   clearTimeout(sseDebounce);sseDebounce=null
+   scheduleSseCatchup()
+  })
+  es.onerror=()=>{
+   if(es&&es.readyState===EventSource.CLOSED){
+    es=null
+    if(!sseRetryTimer&&s.root)sseRetryTimer=setTimeout(()=>{sseRetryTimer=null;connectEvents()},5000)
+   }
+  }
+ }catch(_){es=null}
+}
+window.addEventListener('beforeunload',disconnectEvents)
 const names=['工作概览','任务中心','Agent 管理','协作记录','工作站管理','备份与迁移']
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M5 3h14v18H5zM8 9h8M8 14h8','M16 21v-3a7 5 0 0 0-14 0v3M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4q7 4 0 7M18 14q5 1 4 7','M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v6l4 2','M2 4h20v13H2zM12 17v4M7 21h10','M4 10v11h16V10M2 4h20v6H2zM9 14h6']
 const states={pending:'待处理',authorized:'已授权',running:'执行中',paused:'已暂停',awaiting_user:'待确认',merged:'已完成',active:'可用',disabled:'停用',unavailable:'不可用'}
@@ -23,30 +98,11 @@ function show(title,html){
 function syncPoll(){
  const hasAsync=Boolean(s.root&&((s.async_tasks||[]).some(id=>s.tasks?.some(t=>t.id===id&&t.state==='running'))||(s.dag_active||[]).length>0))
  if(hasAsync&&!pollTimer){
-  pollTimer=setInterval(async()=>{
-   if(busy||pollInFlight)return
-   pollInFlight=true
-   const mySeq=pollSeq
-   const ctl=new AbortController(), abortTimer=setTimeout(()=>ctl.abort(),15000)
-   try{
-    const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({action:'view',version:s.version}),signal:ctl.signal})
-    if(!res.ok||mySeq!==pollSeq)return
-    const r=await res.json()
-    if(mySeq!==pollSeq)return
-    if(r.version>s.version){
-     const keepId=modal.open&&!modal.querySelector('form')?openDetailId:null
-     s=r
-     render()
-     if(keepId&&s.tasks?.some(t=>t.id===keepId))detail(keepId)
-    }else if(r.version===s.version&&!(r.async_tasks||[]).some(id=>r.tasks?.some(t=>t.id===id&&t.state==='running'))&&!(r.dag_active||[]).length){
-     clearInterval(pollTimer);pollTimer=null
-    }
-   }catch(_){}
-   finally{clearTimeout(abortTimer);pollInFlight=false}
-  },1000)
+  pollTimer=setInterval(()=>refreshState(),1000)
  }else if(!hasAsync&&pollTimer){
   clearInterval(pollTimer);pollTimer=null
  }
+ connectEvents()
 }
 function form(title,action,body,label='保存',id=''){
  show(title,`<form data-action="${action}">${id?'<input type="hidden" name="id" value="'+esc(id)+'">':''}${body}<button class="primary">${label}</button></form>`)
@@ -60,9 +116,11 @@ async function api(action,data={}){
  if(!res.ok)throw Error('会话失效，请使用启动窗口中的地址重新打开')
  const r=await res.json()
  if(action==="scan" && r.report){showReport(r.report);return}
- if(action==='quit'&&!r.error){modal.close();document.body.innerHTML='<main><h1>协同工坊已退出</h1><p>可以关闭此标签页。</p></main>';return}
+ if(action==='quit'&&!r.error){disconnectEvents();modal.close();document.body.innerHTML='<main><h1>协同工坊已退出</h1><p>可以关闭此标签页。</p></main>';return}
  pollSeq++
  s=r
+ if(s.version>=sseTargetVer){clearTimeout(sseDebounce);sseDebounce=null}
+ if(r.tasks)maybeNotify(r.tasks)
  if(r.warning)message(r.warning)
  if(r.error){render();if(action==='dispatch'&&s.tasks?.some(t=>t.id===data.id))detail(data.id);if(r.error.includes('刷新页面'))modal.close();throw Error(r.error)}
  modal.close()
@@ -73,7 +131,7 @@ async function api(action,data={}){
  else if(r.selected)detail(r.selected,r.receipt)
  else if(['edit','remove','add'].includes(action))message('成员配置已保存')
  }catch(e){if(modal.open)modal.querySelector('.error').textContent=e.message;else message(e.message)}
- finally{busy=false}
+ finally{busy=false;scheduleSseCatchup()}
 }
 function stations(recentOnly=false){
  return (recentOnly?'':'<div class="row space">'+primary('新建工作站','create')+btn('打开已有工作站','open')+btn('体验模式','demo')+'</div>')+card('<h2>最近使用</h2>'+ (s.recent.map(p=>'<div class="person"><div><b>'+esc(base(p))+'</b><small>'+esc(p)+'</small></div>'+btn('打开','recent',p)+'</div>').join('')||'<p>暂无记录。可新建工作站，或打开已有的独立站点目录。</p>'))
@@ -87,12 +145,12 @@ function tasks(list){
 function render(){
  $('nav').innerHTML=s.root?names.map((n,i)=>`<button data-op="page" data-value="${i}" class="${page===i?'active':''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="${icons[i]}"/></svg>${n}</button>`).join(''):''
  if(!s.root){main.innerHTML='<div class="intro"><section class="hero"><img src="/logo.svg" alt=""><h1>欢迎使用协同工坊</h1><p>创建独立的本地工作站，或用示例任务体验一次跨成员交接。</p><div class="row">'+primary('新建工作站','create')+btn('体验模式','demo')+'</div></section>'+card('<div class="row between"><b>本地环境已就绪</b><em>Python · SQLite</em>'+btn('环境检测','scan')+btn('打开已有工作站','open')+btn('恢复备份','restore')+'</div>')+'<div class="space">'+stations(true)+'</div></div>';return}
- const ts=s.tasks,as=s.agents,visibleTs=ts.filter(t=>showArchived||!t.archived),archivedCount=ts.filter(t=>t.archived).length,count=x=>ts.filter(t=>t.state===x).length
- let html='<header><div><small>'+esc(base(s.root))+(s.demo?'　/　临时体验，退出后清空':'　/　本地工作站')+'</small><h1>'+names[page]+'</h1></div><div class="row">'+btn('切换工作站','page','4')+(page<2?primary('＋ 新建任务','new'):page===2?btn('环境检测','scan')+primary('＋ 添加成员','add'):'')+'</div></header>'
+ const ts=s.tasks,as=s.agents,attCount=ts.filter(needsAttention).length,visibleTs=ts.filter(t=>(showArchived||!t.archived)&&(!onlyAttention||needsAttention(t))),archivedCount=ts.filter(t=>t.archived).length,count=x=>ts.filter(t=>t.state===x).length
+ let html='<header><div><small>'+esc(base(s.root))+(s.demo?'　/　临时体验，退出后清空':'　/　本地工作站')+'</small><h1>'+names[page]+'</h1></div><div class="row">'+(attCount||onlyAttention?btn('待拍板 ('+attCount+')','toggle_attention','',onlyAttention?'attention-btn is-on':'attention-btn'):'')+btn('提醒:'+(notifyOn?'开':'关'),'toggle_notify','',notifyOn?'notify-btn is-on':'notify-btn')+btn('切换工作站','page','4')+(page<2?primary('＋ 新建任务','new'):page===2?btn('环境检测','scan')+primary('＋ 添加成员','add'):'')+'</div></header>'
  if(page===0){
  html+='<div class="stats">'+[['可用成员',active().length+' / '+as.length],['执行中',count('running')],['等待确认',count('awaiting_user')],['已完成',count('merged')]].map(([k,v])=>card('<small>'+k+'</small><b>'+v+'</b>')).join('')+'</div><div class="split">'+card('<div class="row between"><h2>最近创建</h2>'+btn('全部任务 →','page','1','link')+'</div>'+tasks(ts.filter(t=>!t.archived).slice(0,6)))+card('<h2>Agent 团队</h2>'+as.map(a=>person(a,false)).join(''))+'</div>'
  }
- if(page===1)html+=card('<div class="row space"><input id="search" placeholder="搜索任务、项目、协调者或编号"><select id="filter"><option value="">全部状态</option>'+options(Object.keys(states).slice(0,6))+'</select>'+(archivedCount?btn((showArchived?'隐藏':'显示')+'已归档 ('+archivedCount+')','toggle_archived','','link'):'')+'</div><div id="list">'+tasks(visibleTs)+'</div>')
+ if(page===1)html+=card('<div class="row space"><input id="search" placeholder="搜索任务、项目、协调者或编号"><select id="filter"><option value="">全部状态</option>'+options(Object.keys(states).slice(0,6))+'</select>'+(onlyAttention?btn('仅看待拍板 ×','toggle_attention','','link'):'')+(archivedCount?btn((showArchived?'隐藏':'显示')+'已归档 ('+archivedCount+')','toggle_archived','','link'):'')+'</div><div id="list">'+tasks(visibleTs)+'</div>')
  if(page===2)html+='<div class="grid">'+as.map(a=>card(person(a,true)+'<p>'+esc(a.capabilities.join(' · ')||'未设置能力')+'</p>')).join('')+'</div>'
  if(page===3)html+=card(ts.filter(t=>t.checkpoints.length+t.coordinator_history.length).map(t=>tasks([t])+historyOf(t)).join('')||'还没有交接或进度记录。')
  if(page===4)html+=card('<h2>当前工作站</h2>'+esc(s.root)+'<small>'+s.identity+'</small>')+stations()
@@ -221,7 +279,7 @@ function detail(id,receipt){
  openDetailId=id
 }
 document.addEventListener('input',e=>{
- if(['search','filter'].includes(e.target.id))$('#list').innerHTML=tasks(s.tasks.filter(t=>(showArchived||!t.archived)&&(!$('#filter').value||t.state===$('#filter').value)&&[t.id,t.project,t.title,t.coordinator].join(' ').toLowerCase().includes($('#search').value.toLowerCase())))
+ if(['search','filter'].includes(e.target.id))$('#list').innerHTML=tasks(s.tasks.filter(t=>(showArchived||!t.archived)&&(!onlyAttention||needsAttention(t))&&(!$('#filter').value||t.state===$('#filter').value)&&[t.id,t.project,t.title,t.coordinator].join(' ').toLowerCase().includes($('#search').value.toLowerCase())))
 })
 document.addEventListener('click',e=>{
  const b=e.target.closest('[data-op]');if(!b)return
@@ -229,6 +287,17 @@ document.addEventListener('click',e=>{
  if(op==='close')return modal.close()
  if(op==='page'){page=+v;render();return}
  if(op==='toggle_archived'){showArchived=!showArchived;render();return}
+ if(op==='toggle_attention'){onlyAttention=!onlyAttention;if(onlyAttention)page=1;render();return}
+ if(op==='toggle_notify'){
+  notifyOn=!notifyOn
+  try{localStorage.setItem('synapse_notify',notifyOn?'1':'0')}catch(_){}
+  if(notifyOn){
+   if(typeof Notification==='undefined'){message('当前浏览器不支持桌面通知，已保留顶栏角标提醒')}
+   else if(Notification.permission==='default'){Notification.requestPermission().then(p=>{if(p!=='granted')message('未授予桌面通知权限，已保留顶栏角标提醒')}).catch(()=>{})}
+   else if(Notification.permission!=='granted'){message('桌面通知权限已关闭，已保留顶栏角标提醒')}
+  }
+  render();return
+ }
  if(op==='dag_focus'){
   const k=b.dataset.key,wrap=b.closest('.dag-wrap')
   if(wrap){

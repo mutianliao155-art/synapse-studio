@@ -102,11 +102,23 @@ def run_cli(argv=None, env=None):
 
     sub.add_parser("mcp-server", help="Run zero-dependency Stdio JSON-RPC 2.0 MCP server")
     sub.add_parser("mcp-config", help="Print MCP client configuration JSON snippet")
+    p_mcp_install = sub.add_parser("mcp-install", help="Safely merge Synapse Studio MCP config into a client JSON file")
+    p_mcp_install.add_argument("--client", choices=["claude", "cursor", "generic"], default="generic")
+    p_mcp_install.add_argument("--config-path", default=None, help="Target JSON config file path")
+    p_mcp_install.add_argument("--apply", action="store_true", help="Write changes (default is dry-run preview)")
 
     args = p.parse_args(argv)
     if args.cmd == "mcp-config":
         from mcp_server import build_mcp_config
         return build_mcp_config(args.station or "")
+    if args.cmd == "mcp-install":
+        from mcp_server import install_mcp_config
+        return install_mcp_config(
+            args.station or "",
+            client=args.client,
+            config_path=args.config_path,
+            apply=bool(args.apply),
+        )
     if not args.station or not str(args.station).strip():
         raise ValueError("station directory required (--station or SYNAPSE_STATION_DIR)")
     root = Path(args.station)

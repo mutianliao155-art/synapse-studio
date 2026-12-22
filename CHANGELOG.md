@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.0 (2026-12-23)
+
+### Added (Real-Time SSE Cockpit, Pending-Approval Focus, MCP Resources/Prompts & Safe `mcp-install`)
+- **Zero-dependency SSE event stream (`studio.py`)**: Added bounded `EventBus` (max 16 subscribers, per-subscriber queue cap 64, instant sentinel wakeup on `close()` / `quit`), authenticated `GET /api/events` endpoint, keepalive heartbeats, and `PRAGMA data_version` detection so external MCP writes also trigger real-time UI updates.
+- **Minimalist pending-approval focus & tiered alerts (`studio.js`, `studio.css`)**: Connected `EventSource` with debounced refresh and automatic polling fallback; added top-bar「待拍板」counter/filter badge (`awaiting_user` + `converged` plans) and opt-in browser `Notification` toggle (`localStorage` persisted, deduplicated, graceful fallback when unsupported or denied).
+- **MCP `resources` & `prompts` (`mcp_server.py`)**: Extended MCP server (`0.5.0`) with read-only `resources/list`, `resources/templates/list`, `resources/read` (`synapse://station/summary`, `synapse://tasks/pending_approval`, `synapse://tasks/active`, `synapse://task/{task_id}/brief`), and `prompts/list`, `prompts/get` (`handoff_brief`, `readonly_review`), preserving strict URI allowlisting, lone-surrogate rejection, and all 13 forbidden human-gate tools.
+- **Safe MCP client config installer (`cli.py`, `mcp_server.py`)**: Added `cli.py mcp-install --client <claude|cursor|generic> [--config-path ...] [--apply]` (dry-run by default; `--apply` creates a unique `O_EXCL` timestamped `.bak` backup, atomically merges only `mcpServers["synapse-studio"]`, preserves existing servers, and rejects corrupted JSON, symlinks, or path traversal).
+- **Tests**: Added `test_v050.py` and extended `ui_checks.py` with SSE authentication, real-time push refresh, pending-approval badge filter, and notification toggle assertions.
+
 ## v0.4.2 (2026-12-23)
 
 ### Fixed (Lone-Surrogate Request Rejection & Non-Array `depends_on` Detail Guard)

@@ -28,6 +28,11 @@ def check(root):
             raise AssertionError("unauthenticated access")
         except HTTPError as e:
             assert e.code == 403
+        try:
+            urlopen(Request(url.split('#')[0]+"api/events"))
+            raise AssertionError("unauthenticated sse access")
+        except HTTPError as e:
+            assert e.code == 403
         with sync_playwright() as pw:
             exe = os.environ.get("SYNAPSE_CHROME_EXE")
             browser = pw.chromium.launch(executable_path=exe, headless=True) if exe else pw.chromium.launch(channel="chrome", headless=True)
@@ -242,6 +247,26 @@ def check(root):
             assert p.locator("dialog .dag-edge.is-active").count() == 2
             assert p.locator('dialog .dag-node[data-key="root"].is-active').count() == 1
             click("关闭")
+            # v0.5.0: Pending-approval badge filter, notify toggle, and SSE live push refresh
+            p.locator('[data-op="toggle_attention"]').click()
+            assert p.locator(".task", has_text="回收测试").count() == 1
+            assert p.locator(".task", has_text="拓扑验证").count() == 0
+            p.locator('[data-op="toggle_attention"]').first.click()
+            p.locator('[data-op="toggle_notify"]').click()
+            assert "提醒:开" in p.locator('[data-op="toggle_notify"]').inner_text()
+            p.locator('[data-op="toggle_notify"]').click()
+            assert "提醒:关" in p.locator('[data-op="toggle_notify"]').inner_text()
+            sse_title = "SSE实时推送验证"
+            push_res = p.evaluate("""async (title) => {
+                const res = await fetch('/api', {
+                    method: 'POST',
+                    headers: {'X-Session': location.hash.slice(1)},
+                    body: JSON.stringify({action:'submit', actor:'A', project:'SSE', title, version: s.version}),
+                });
+                return await res.json();
+            }""", sse_title)
+            assert push_res.get("selected"), push_res
+            p.locator(".task", has_text=sse_title).first.wait_for(timeout=3500)
             assert not errors,errors
             click("退出工坊")
             wait("协同工坊已退出")
