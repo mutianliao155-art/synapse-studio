@@ -13,9 +13,9 @@ TOOLS = {
     "Cursor": ("cursor",), "Ollama": ("ollama",),
 }
 COMMON = {
-    "LOCALAPPDATA": ("Programs/Cursor", "Programs/Antigravity", "Programs/Ollama"),
+    "LOCALAPPDATA": ("Programs/Cursor", "Programs/Antigravity", "Programs/Ollama", "Microsoft/WinGet/Links"),
     "APPDATA": ("npm",),
-    "USERPROFILE": (".local/bin", ".cargo/bin"),
+    "USERPROFILE": (".local/bin", ".cargo/bin", "scoop/shims"),
     "ProgramFiles": ("Git/cmd", "nodejs", "DeepSeek Harness", "Antigravity"),
 }
 
@@ -37,6 +37,14 @@ def safe_absolute(raw):
                         (os.path.isreserved(part) if hasattr(os.path, "isreserved") else PureWindowsPath(part).is_reserved()) for part in p.parts[1:]))
 
 
+def _normalize_target(target):
+    if target.startswith("\\\\?\\UNC\\"):
+        return ""
+    if target.startswith("\\\\?\\") and len(target) >= 6 and target[5] == ":":
+        return target[4:]
+    return target
+
+
 def probe(path):
     try:
         meta = os.lstat(path)
@@ -45,7 +53,15 @@ def probe(path):
     except (OSError, ValueError):
         return "blocked"
     if stat.S_ISLNK(meta.st_mode) or getattr(meta, "st_file_attributes", 0) & 0x400:
-        return "blocked"
+        try:
+            target = _normalize_target(os.path.realpath(path, strict=True))
+            if not target or not safe_absolute(target):
+                return "blocked"
+            if not local_drive(PureWindowsPath(target).drive):
+                return "blocked"
+            meta = os.stat(target)
+        except (OSError, ValueError):
+            return "blocked"
     if stat.S_ISDIR(meta.st_mode):
         return "dir"
     return "file" if stat.S_ISREG(meta.st_mode) else "blocked"

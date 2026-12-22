@@ -110,6 +110,47 @@ class Windows(unittest.TestCase):
         with patch("discovery.probe",side_effect=fake):
             self.assertEqual(tools(self.env)["Codex"]["status"],"unknown")
 
+    def test_local_junction_allowed(self):
+        real_dir=self.base/"nvm_node"
+        real_dir.mkdir()
+        (real_dir/"node.exe").touch()
+        (real_dir/"codex.cmd").write_text("echo BAD")
+        link_dir=self.base/"nodejs_junction"
+        subprocess.check_call(["cmd","/c","mklink","/J",str(link_dir),str(real_dir)],
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        report=discovery.discover({"PATH":str(link_dir)})
+        hits={item["name"]: item for item in report["tools"]}
+        self.assertEqual(report["skipped"],0)
+        self.assertEqual(hits["Node.js"]["status"],"found")
+        self.assertEqual(hits["Codex"]["status"],"found")
+        self.assertEqual(hits["Cursor"]["status"],"missing")
+
+    def test_reparse_to_unc_or_mapped_blocked(self):
+        real_lstat=os.lstat
+        (self.bin/"codex.cmd").touch()
+        (self.bin/"ollama.exe").touch()
+        def fake_lstat(path):
+            if path in (self.bin/"codex.cmd", self.bin/"ollama.exe"):
+                from types import SimpleNamespace
+                return SimpleNamespace(st_mode=0,st_file_attributes=0x400)
+            return real_lstat(path)
+        def fake_realpath(path,strict=False):
+            if Path(path)==self.bin/"codex.cmd":
+                return r"\\evil\share\codex.cmd"
+            if Path(path)==self.bin/"ollama.exe":
+                return r"Z:\mapped\ollama.exe"
+            return os.path.abspath(path)
+        real_local=discovery.local_drive
+        def fake_local(drive):
+            return False if drive.upper()=="Z:" else real_local(drive)
+        with patch("os.lstat",side_effect=fake_lstat), \
+             patch("os.path.realpath",side_effect=fake_realpath), \
+             patch("discovery.local_drive",side_effect=fake_local):
+            hits=tools(self.env)
+        self.assertEqual(hits["Codex"]["status"],"unknown")
+        self.assertEqual(hits["Ollama"]["status"],"unknown")
+        self.assertEqual(hits["Cursor"]["status"],"missing")
+
     def test_isolation(self):
         app=Studio(self.base/"studio")
         self.addCleanup(app.close)
