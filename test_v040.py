@@ -71,7 +71,7 @@ class TestV040McpServerProtocolAndSecurity(unittest.TestCase):
             self.assertEqual(len(responses), 8)  # notification emits no response
 
             by_id = {r["id"]: r for r in responses if r.get("id") is not None}
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.5.1")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.5.2")
             self.assertEqual(by_id[2]["result"], {})
             tool_names = [t["name"] for t in by_id[3]["result"]["tools"]]
             self.assertEqual(

@@ -4,6 +4,8 @@ from discovery import discover
 import json
 import queue
 import secrets
+import select
+import socket
 import tempfile
 import threading
 import webbrowser
@@ -498,6 +500,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _peer_disconnected(self) -> bool:
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return True
+        if not hasattr(sock, "fileno"):
+            return False
+        try:
+            if sock.fileno() < 0:
+                return True
+            r, _, x = select.select([sock], [], [sock], 0)
+            if x:
+                return True
+            if r:
+                data = sock.recv(1, socket.MSG_PEEK)
+                if not data:
+                    return True
+        except (BlockingIOError, InterruptedError, TimeoutError):
+            return False
+        except (OSError, ValueError):
+            return True
+        return False
+
     def _handle_sse(self, parsed):
         self.close_connection = True
         if self.headers.get("Host") != self.server.address:
@@ -524,11 +548,14 @@ class Handler(BaseHTTPRequestHandler):
             idle_ticks = 0
             while not app.quit:
                 try:
-                    ev = q.get(timeout=2.0)
+                    ev = q.get(timeout=0.5)
                 except queue.Empty:
+                    if self._peer_disconnected():
+                        break
                     idle_ticks += 1
-                    app.check_external_changes()
-                    if idle_ticks >= 10:
+                    if idle_ticks % 4 == 0:
+                        app.check_external_changes()
+                    if idle_ticks >= 40:
                         idle_ticks = 0
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()

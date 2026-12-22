@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.2 (2026-12-23)
+
+### Fixed (Idle Client SSE Disconnect Detection)
+- **Fast release of SSE handler threads and subscription slots on idle client disconnect (`studio.py`)**: `_handle_sse()` now polls `q.get(timeout=0.5)` and runs a non-blocking `select()` + `socket.MSG_PEEK` peer-EOF/error check (`_peer_disconnected()`), releasing the HTTP handler thread and `EventBus` subscriber slot in under 1 second when a client closes an idle stream without waiting for multiple keepalive cycles (closes the P2-2 idle-disconnect residual).
+- **Tests**: Added `test_v052.py` verifying idle client disconnect releases both the `EventBus` slot and HTTP handler thread within 2 seconds while keeping healthy idle streams connected.
+
 ## v0.5.1 (2026-12-23)
 
 ### Fixed (SSE Reconnect Catch-Up, Ancestor Junction/Symlink Guard & Audit P2s)
