@@ -58,14 +58,16 @@ function connectEvents(){
  if(es)return
  try{
   es=new EventSource('/api/events?session='+encodeURIComponent(token))
-  es.addEventListener('state_changed',e=>{
+  const onEv=e=>{
    let d={};try{d=JSON.parse(e.data||'{}')}catch(_){}
    const v=Number(d.version||0)
    if(v&&v<=s.version)return
    if(v>sseTargetVer)sseTargetVer=v
    clearTimeout(sseDebounce);sseDebounce=null
    scheduleSseCatchup()
-  })
+  }
+  es.addEventListener('connected',onEv)
+  es.addEventListener('state_changed',onEv)
   es.onerror=()=>{
    if(es&&es.readyState===EventSource.CLOSED){
     es=null

@@ -499,11 +499,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _handle_sse(self, parsed):
+        self.close_connection = True
         if self.headers.get("Host") != self.server.address:
             return self.send_error(403)
         qs = parse_qs(parsed.query)
         tok = (qs.get("session") or [""])[0] or (self.headers.get("X-Session") or "")
-        if not tok or not secrets.compare_digest(tok, self.server.token):
+        if not tok or not secrets.compare_digest(tok.encode("utf-8"), self.server.token.encode("utf-8")):
             return self.send_error(403)
         app = self.server.app
         q = app.events.subscribe()
@@ -513,9 +514,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-store")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
+            self.close_connection = True
             init_ev = app.sse_snapshot()
             self.wfile.write(f"event: connected\ndata: {json.dumps(init_ev)}\n\n".encode("utf-8"))
             self.wfile.flush()

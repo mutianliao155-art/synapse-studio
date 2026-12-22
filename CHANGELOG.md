@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.1 (2026-12-23)
+
+### Fixed (SSE Reconnect Catch-Up, Ancestor Junction/Symlink Guard & Audit P2s)
+- **Catch up missed versions on SSE reconnect (`studio.js`)**: `connectEvents()` now listens to both `connected` and `state_changed`, advancing `sseTargetVer` and triggering `scheduleSseCatchup()` whenever a reconnected stream reports a newer server version (P1-1).
+- **Reject symlink/junction anywhere in ancestor path (`mcp_server.py`)**: `_assert_no_symlink_target()` now walks `(path, *path.parents)` checking `is_symlink()`, `Path.is_junction()`, and `os.path.isjunction()`, blocking parent Windows junction redirection during `mcp-install` (P1-2).
+- **Non-ASCII token returns clean 403 (`studio.py`)**: `_handle_sse()` compares UTF-8 bytes in `secrets.compare_digest()` instead of ASCII-only `str`, returning `403` cleanly instead of dropping the connection (P2-1).
+- **Immediate SSE HTTP thread exit (`studio.py`)**: `_handle_sse()` sets `self.close_connection = True`, eliminating the ~2s post-exit socket wait (P2-2).
+- **Reject existing whitespace-only invalid JSON (`mcp_server.py`)**: `install_mcp_config()` no longer skips `json.loads()` on existing whitespace-only files, refusing to overwrite them (P2-3).
+- **Tests**: Added `test_v051.py` covering all 2 P1 and 3 P2 fixes from the `v0.5.0` independent audit.
+
 ## v0.5.0 (2026-12-23)
 
 ### Added (Real-Time SSE Cockpit, Pending-Approval Focus, MCP Resources/Prompts & Safe `mcp-install`)

@@ -1,4 +1,4 @@
-# Synapse Studio (v0.5.0)
+# Synapse Studio (v0.5.1)
 
 [中文说明](README.md) | **English**
 

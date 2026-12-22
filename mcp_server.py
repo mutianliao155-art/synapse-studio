@@ -21,7 +21,7 @@ from station import Station
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.5.1"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",
@@ -640,9 +640,23 @@ def default_client_config_path(client: str) -> Path:
     raise ValueError("--config-path is required for generic client")
 
 
+def _is_reparse_or_link(p: Path) -> bool:
+    if p.is_symlink():
+        return True
+    is_junc = getattr(p, "is_junction", None)
+    if callable(is_junc) and is_junc():
+        return True
+    os_junc = getattr(os.path, "isjunction", None)
+    if callable(os_junc) and os_junc(str(p)):
+        return True
+    return False
+
+
 def _assert_no_symlink_target(path: Path) -> None:
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        raise ValueError(f"refusing to write through symlink: {path}")
+    abs_path = Path(os.path.abspath(str(path)))
+    for p in (abs_path, *abs_path.parents):
+        if _is_reparse_or_link(p):
+            raise ValueError(f"refusing to write through symlink or junction: {p}")
 
 
 def install_mcp_config(
@@ -674,14 +688,13 @@ def install_mcp_config(
             raw_text = target.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError(f"existing config is not valid UTF-8 JSON: {exc}") from exc
-        if raw_text.strip():
-            try:
-                parsed = json.loads(raw_text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"existing config is not valid JSON: {exc}") from exc
-            if not isinstance(parsed, dict):
-                raise ValueError("existing config root must be a JSON object")
-            existing = parsed
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"existing config is not valid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("existing config root must be a JSON object")
+        existing = parsed
 
     servers = existing.get("mcpServers")
     if servers is None:
