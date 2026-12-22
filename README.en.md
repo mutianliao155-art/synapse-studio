@@ -1,4 +1,4 @@
-# Synapse Studio (v0.2.0)
+# Synapse Studio (v0.2.1)
 
 [中文说明](README.md) | **English**
 
@@ -34,6 +34,7 @@ A lightweight, local-first, zero-dependency multi-Agent task ledger and controll
    - `cli` stays disabled unless the host explicitly configures a runner or provides a local private `config/cli_allowlist.private.json`.
    - Enforces explicit per-agent allowlists with absolute local executable paths and `argv` arrays, runs with `shell=False`, passes task JSON via `stdin`, and supports timeout termination. Non-zero exits, invalid JSON, or mismatched `dispatch_id` receipts safely transition the task back to `paused` with no automatic retry or merge. `*.private.json` files are excluded from exports and Git.
    - Passes a minimal safe environment by default; for tools that need extra variables (e.g., Node-based CLIs on Windows), explicitly add `"env_passthrough": ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"]` to the allowlist entry. Pausing a task or quitting Studio actively terminates running background CLI subprocesses, and re-dispatching the same task is blocked until the previous process has exited.
+   - **Ready-to-use CLI bridge templates**: See `examples/cli_bridge.py` and `examples/cli_allowlist.example.json` to wire **Codex**, **Claude Code**, **Gemini CLI**, or custom executables into `config/cli_allowlist.private.json` (with `--dry-run` smoke testing, automatic `--artifact` `sha256` hashing, and `--test-cmd` / `--report-path` verifiable `test_receipt` generation).
 5. **Cross-Entry Relay CLI (`cli.py`)**
    - Lets any external Agent or script inspect, resume, hand off, and recover tasks cleanly (pass `--station <dir>` or set `SYNAPSE_STATION_DIR`, add `--brief` for a one-line summary):
      ```bash

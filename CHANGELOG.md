@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.1 (2026-12-22)
+
+### Added
+- **Controlled external CLI bridge & templates (`examples/cli_bridge.py`, `examples/cli_allowlist.example.json`)**: Zero-dependency Python bridge supporting Codex, Claude Code, Gemini CLI, and custom binaries (`shell=False`), with `--dry-run`, automatic `--artifact` `sha256` hashing, and `--test-cmd` / `--report-path` verifiable `test_receipt` generation.
+- **Task archiving (`archive` / `unarchive`)**: Completed (`merged`) tasks can now be archived/unarchived in the ledger (preserving full audit history); UI overview/task center and `cli.py list` hide archived tasks by default (with a UI toggle and `--include-archived` CLI flag).
+- **Strict verification UI (`merge_strict`)**: Added a「严格核验完成」modal in `studio.js` allowing users to run `merge` with `require_evidence=True` and enter an audited `override_reason` when no structured artifacts or passing test receipt exist.
+- **Tests**: Added `test_v021.py` covering CLI bridge dry-run + artifact/test-receipt roundtrip through `Station`, custom provider execution & error handling, `cli_allowlist.example.json` schema validation, task archiving/unarchiving & CLI filtering, and UI hooks.
+
 ## v0.2.0 (2026-12-22)
 
 ### Added

@@ -61,6 +61,7 @@ def run_cli(argv=None, env=None):
     p_list = sub.add_parser("list", help="List tasks (read-only)")
     p_list.add_argument("--project", default=None)
     p_list.add_argument("--state", default=None)
+    p_list.add_argument("--include-archived", action="store_true", help="Include archived tasks")
 
     p_status = sub.add_parser("status", help="Inspect one task by ID (read-only)")
     p_status.add_argument("task_id")
@@ -90,6 +91,8 @@ def run_cli(argv=None, env=None):
         with Station(root, object(), inspect_only=True) as st:
             tasks = _load_tasks(st.reader)
             if args.cmd == "list":
+                if not args.include_archived:
+                    tasks = [t for t in tasks if not t.get("archived")]
                 if args.project is not None:
                     tasks = [t for t in tasks if t["project"] == args.project]
                 if args.state is not None:

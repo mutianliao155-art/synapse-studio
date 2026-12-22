@@ -1,5 +1,5 @@
 const $=s=>document.querySelector(s), main=$('main'), modal=$('dialog'), token=location.hash.slice(1)
-let s={}, page=0, timer, pollTimer, openDetailId=null, busy=false
+let s={}, page=0, timer, pollTimer, openDetailId=null, showArchived=false, busy=false
 const names=['工作概览','任务中心','Agent 管理','协作记录','工作站管理','备份与迁移']
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M5 3h14v18H5zM8 9h8M8 14h8','M16 21v-3a7 5 0 0 0-14 0v3M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4q7 4 0 7M18 14q5 1 4 7','M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v6l4 2','M2 4h20v13H2zM12 17v4M7 21h10','M4 10v11h16V10M2 4h20v6H2zM9 14h6']
 const states={pending:'待处理',authorized:'已授权',running:'执行中',paused:'已暂停',awaiting_user:'待确认',merged:'已完成',active:'可用',disabled:'停用',unavailable:'不可用'}
@@ -80,12 +80,12 @@ function tasks(list){
 function render(){
  $('nav').innerHTML=s.root?names.map((n,i)=>`<button data-op="page" data-value="${i}" class="${page===i?'active':''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="${icons[i]}"/></svg>${n}</button>`).join(''):''
  if(!s.root){main.innerHTML='<div class="intro"><section class="hero"><img src="/logo.svg" alt=""><h1>欢迎使用协同工坊</h1><p>创建独立的本地工作站，或用示例任务体验一次跨成员交接。</p><div class="row">'+primary('新建工作站','create')+btn('体验模式','demo')+'</div></section>'+card('<div class="row between"><b>本地环境已就绪</b><em>Python · SQLite</em>'+btn('环境检测','scan')+btn('打开已有工作站','open')+btn('恢复备份','restore')+'</div>')+'<div class="space">'+stations(true)+'</div></div>';return}
- const ts=s.tasks,as=s.agents,count=x=>ts.filter(t=>t.state===x).length
+ const ts=s.tasks,as=s.agents,visibleTs=ts.filter(t=>showArchived||!t.archived),archivedCount=ts.filter(t=>t.archived).length,count=x=>ts.filter(t=>t.state===x).length
  let html='<header><div><small>'+esc(base(s.root))+(s.demo?'　/　临时体验，退出后清空':'　/　本地工作站')+'</small><h1>'+names[page]+'</h1></div><div class="row">'+btn('切换工作站','page','4')+(page<2?primary('＋ 新建任务','new'):page===2?btn('环境检测','scan')+primary('＋ 添加成员','add'):'')+'</div></header>'
  if(page===0){
- html+='<div class="stats">'+[['可用成员',active().length+' / '+as.length],['执行中',count('running')],['等待确认',count('awaiting_user')],['已完成',count('merged')]].map(([k,v])=>card('<small>'+k+'</small><b>'+v+'</b>')).join('')+'</div><div class="split">'+card('<div class="row between"><h2>最近创建</h2>'+btn('全部任务 →','page','1','link')+'</div>'+tasks(ts.slice(0,6)))+card('<h2>Agent 团队</h2>'+as.map(a=>person(a,false)).join(''))+'</div>'
+ html+='<div class="stats">'+[['可用成员',active().length+' / '+as.length],['执行中',count('running')],['等待确认',count('awaiting_user')],['已完成',count('merged')]].map(([k,v])=>card('<small>'+k+'</small><b>'+v+'</b>')).join('')+'</div><div class="split">'+card('<div class="row between"><h2>最近创建</h2>'+btn('全部任务 →','page','1','link')+'</div>'+tasks(ts.filter(t=>!t.archived).slice(0,6)))+card('<h2>Agent 团队</h2>'+as.map(a=>person(a,false)).join(''))+'</div>'
  }
- if(page===1)html+=card('<div class="row space"><input id="search" placeholder="搜索任务、项目、协调者或编号"><select id="filter"><option value="">全部状态</option>'+options(Object.keys(states).slice(0,6))+'</select></div><div id="list">'+tasks(ts)+'</div>')
+ if(page===1)html+=card('<div class="row space"><input id="search" placeholder="搜索任务、项目、协调者或编号"><select id="filter"><option value="">全部状态</option>'+options(Object.keys(states).slice(0,6))+'</select>'+(archivedCount?btn((showArchived?'隐藏':'显示')+'已归档 ('+archivedCount+')','toggle_archived','','link'):'')+'</div><div id="list">'+tasks(visibleTs)+'</div>')
  if(page===2)html+='<div class="grid">'+as.map(a=>card(person(a,true)+'<p>'+esc(a.capabilities.join(' · ')||'未设置能力')+'</p>')).join('')+'</div>'
  if(page===3)html+=card(ts.filter(t=>t.checkpoints.length+t.coordinator_history.length).map(t=>tasks([t])+historyOf(t)).join('')||'还没有交接或进度记录。')
  if(page===4)html+=card('<h2>当前工作站</h2>'+esc(s.root)+'<small>'+s.identity+'</small>')+stations()
@@ -124,20 +124,22 @@ function detail(id,receipt){
  else if(['pending','paused'].includes(st))body+=primary('授权此任务','authorize',id)
  if(st==='authorized'&&t.progress<100)body+=primary('开始派发','dispatch',id)
  if(st==='running')body+=isAsync?btn('暂停（放弃后台回执）','pause',id):btn('回收结果','collect',id)+btn('保存断点','pause',id)+primary('提交验收','deliver',id)
- if(st==='awaiting_user')body+=primary('人工确认完成','merge',id)
+ if(st==='awaiting_user')body+=primary('人工确认完成','merge',id)+btn('严格核验完成','merge_strict',id)
  }
+ if(st==='merged')body+=btn(t.archived?'取消归档':'归档任务',t.archived?'unarchive':'archive',id)
  if(st!=='merged'&&(!valid||['pending','paused','authorized'].includes(st)))body+=btn(valid?'交接协调者':'恢复任务',valid?'handoff':'recover',id)
  show(t.title,body+'</div>'+evidenceOf(t)+'<h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
  openDetailId=id
 }
 document.addEventListener('input',e=>{
- if(['search','filter'].includes(e.target.id))$('#list').innerHTML=tasks(s.tasks.filter(t=>(!$('#filter').value||t.state===$('#filter').value)&&[t.id,t.project,t.title,t.coordinator].join(' ').toLowerCase().includes($('#search').value.toLowerCase())))
+ if(['search','filter'].includes(e.target.id))$('#list').innerHTML=tasks(s.tasks.filter(t=>(showArchived||!t.archived)&&(!$('#filter').value||t.state===$('#filter').value)&&[t.id,t.project,t.title,t.coordinator].join(' ').toLowerCase().includes($('#search').value.toLowerCase())))
 })
 document.addEventListener('click',e=>{
  const b=e.target.closest('[data-op]');if(!b)return
  const {op,value:v}=b.dataset
  if(op==='close')return modal.close()
  if(op==='page'){page=+v;render();return}
+ if(op==='toggle_archived'){showArchived=!showArchived;render();return}
  if(op==='detail')return detail(v)
  if(s.demo&&['quit','recent','demo','open','restore','create'].includes(op)&&!confirm('离开体验模式会清空临时数据，继续吗？'))return
  if(op==='recent')return api('recent',{path:v})
@@ -165,6 +167,11 @@ document.addEventListener('click',e=>{
  const hint=ad==='file'?'<p>留空将自动读取交付目录中的 <code>'+esc(t.active_dispatch||'')+'.result.json</code>，也可直接粘贴结果 JSON：</p>':'<p>粘贴标准结果 JSON（含 outcome、done，暂停时含 progress 和 next_step）：</p>'
  return form('回收执行结果','collect',hint+'<label>结果 JSON'+(ad==='file'?'（可选）':'')+'<textarea name="result" rows="6" '+(ad==='file'?'':'required')+' placeholder=\'{"outcome":"deliver","done":"已完成"}\'></textarea></label>','确认回收',v)
  }
+ if(op==='merge_strict'){
+ const t=s.tasks.find(x=>x.id===v),ev=t.evidence||{},hasEv=(ev.artifacts||[]).some(a=>a.status==='verified')||(ev.test_receipt?.status==='passed')
+ const hint=hasEv?'<p>检测到已校验产物或测试通过回执，将现场复核文件 sha256 后确认完成。</p>':'<p>当前未检测到结构化产物或通过的测试回执；严格模式必须填写人工豁免理由（将记入账本审计）。</p>'
+ return form('严格核验完成','merge',hint+'<input type="hidden" name="require_evidence" value="1">'+field('人工豁免理由'+(hasEv?'（可选）':'（必填）'),'override_reason','',hasEv?'':'required'),'确认完成',v)
+ }
  if(op==='pause'||op==='deliver'){const isAsync=op==='pause'&&(s.async_tasks||[]).includes(v);return form(b.textContent,op,(isAsync?'<p>暂停将放弃后台 CLI 的本次回执，外部进程可能继续运行至超时。</p>':'')+field('已完成工作','done')+(op==='pause'?field('当前进度（0–99）','progress',s.tasks.find(t=>t.id===v).progress,'type="number" min="0" max="99" required')+field('下一步','next_step'):''),'确认',v)}
  const prompts={review:'确认沿用已有成果并提交人工复核？不会重新派发。',remove:'确认移除此成员？该名称将保留为退役身份。',authorize:'确认授权当前协调者处理此任务？',dispatch:'确认派发？文件适配器将写入本地交付目录。',merge:'确认验收完成？仅更新本地账本，不执行 Git 合并。',quit:'确认关闭独立工坊服务？'}
  if(prompts[op]&&!confirm(prompts[op]))return
@@ -175,6 +182,7 @@ modal.addEventListener('submit',e=>{
  const op=e.target.dataset.action,d=Object.fromEntries(new FormData(e.target))
  for(const k of ['roles','capabilities'])if(k in d)d[k]=d[k].split(/[,，]/).map(x=>x.trim()).filter(Boolean)
  if(op==='collect'){if(d.result&&d.result.trim())d.result=d.result.trim();else delete d.result}
+ if(op==='merge'&&d.require_evidence)d.require_evidence=true
  if(op==='pause'||op==='deliver')d.progress=Number(d.progress??100)
  api(op,d)
 })

@@ -1,0 +1,65 @@
+{
+  "Codex": {
+    "argv": [
+      "/ABS/PATH/TO/python",
+      "-B",
+      "-X",
+      "utf8",
+      "/ABS/PATH/TO/synapse-studio/examples/cli_bridge.py",
+      "--provider",
+      "codex",
+      "--bin",
+      "/ABS/PATH/TO/codex"
+    ],
+    "timeout": 300,
+    "cwd": "/ABS/PATH/TO/YOUR_STATION_DIR",
+    "env_passthrough": [
+      "APPDATA",
+      "LOCALAPPDATA",
+      "PROGRAMDATA",
+      "OPENAI_API_KEY"
+    ]
+  },
+  "Claude Code": {
+    "argv": [
+      "/ABS/PATH/TO/python",
+      "-B",
+      "-X",
+      "utf8",
+      "/ABS/PATH/TO/synapse-studio/examples/cli_bridge.py",
+      "--provider",
+      "claude",
+      "--bin",
+      "/ABS/PATH/TO/claude"
+    ],
+    "timeout": 300,
+    "cwd": "/ABS/PATH/TO/YOUR_STATION_DIR",
+    "env_passthrough": [
+      "APPDATA",
+      "LOCALAPPDATA",
+      "PROGRAMDATA",
+      "ANTHROPIC_API_KEY"
+    ]
+  },
+  "Gemini CLI": {
+    "argv": [
+      "/ABS/PATH/TO/python",
+      "-B",
+      "-X",
+      "utf8",
+      "/ABS/PATH/TO/synapse-studio/examples/cli_bridge.py",
+      "--provider",
+      "gemini",
+      "--bin",
+      "/ABS/PATH/TO/gemini"
+    ],
+    "timeout": 300,
+    "cwd": "/ABS/PATH/TO/YOUR_STATION_DIR",
+    "env_passthrough": [
+      "APPDATA",
+      "LOCALAPPDATA",
+      "PROGRAMDATA",
+      "GEMINI_API_KEY"
+    ]
+  }
+}

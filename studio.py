@@ -293,7 +293,7 @@ class Studio:
                             require_evidence=bool(d.get("require_evidence", False)),
                         )
                         result["evidence_check"] = check
-                    elif action in ("authorize","review","pause","deliver","handoff","recover"):
+                    elif action in ("authorize","review","pause","deliver","handoff","recover","archive","unarchive"):
                         r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
                                  ("reason","target","progress","done","next_step") if k in d})
                         if action in ("pause","deliver","handoff","recover"):

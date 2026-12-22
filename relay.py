@@ -54,7 +54,8 @@ class Relay:
             return self.resume(project=project, query=name)
         task = dict(id=uuid4().hex, project=project, title=title.strip(), coordinator=actor,
                     state="pending", progress=0, done="", next_step="", checkpoints=[], coordinator_history=[],
-                    evidence={"artifacts": [], "test_receipt": None}, dispatched_at=None, merge_audit=None)
+                    evidence={"artifacts": [], "test_receipt": None}, dispatched_at=None, merge_audit=None,
+                    archived=False)
         self.db.execute("INSERT INTO relay_tasks VALUES(?,?,?,?) ON CONFLICT(project,title_key) DO NOTHING",
                         (task["id"], project, name, json.dumps(task)))
         row = self.db.execute("SELECT body FROM relay_tasks WHERE project=? AND title_key=?",
@@ -78,6 +79,9 @@ class Relay:
                     t["state"] = "paused"
                 t["active_dispatch"] = None
                 action = "handoff"
+            elif action in ("archive", "unarchive"):
+                if user_key is not self._key:
+                    raise PermissionError("explicit user confirmation required")
             elif actor not in self.members or actor != t["coordinator"]:
                 raise PermissionError("current coordinator required")
             if action in ("authorize", "review", "merge") and user_key is not self._key:
@@ -112,6 +116,10 @@ class Relay:
                 t["state"] = "merged"
                 if merge_audit is not None:
                     t["merge_audit"] = merge_audit
+            elif action == "archive" and state == "merged" and not t.get("archived"):
+                t["archived"] = True
+            elif action == "unarchive" and t.get("archived"):
+                t["archived"] = False
             else:
                 raise ValueError(f"cannot {action} from {state}")
             self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), task_id))
