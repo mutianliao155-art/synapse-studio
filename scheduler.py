@@ -34,13 +34,11 @@ class DagDispatcher:
                 raise KeyError(parent_id)
             if parent.get("plan_status") != "approved":
                 raise ValueError("plan must be approved before starting DAG")
-            rec = self._parents.get(parent_id)
-            if rec is None:
-                rec = {"cancel": threading.Event(), "paused": threading.Event(), "workers": {}}
-                self._parents[parent_id] = rec
-            else:
-                rec["cancel"].clear()
-                rec["paused"].clear()
+            old = self._parents.get(parent_id)
+            if old is not None and any(t.is_alive() for t in old["workers"].values()):
+                raise ValueError("该计划仍有旧子任务线程未退出，请等待退出后再启动")
+            rec = {"cancel": threading.Event(), "paused": threading.Event(), "workers": {}}
+            self._parents[parent_id] = rec
             self._schedule_ready_locked(parent_id)
 
     def _schedule_ready_locked(self, parent_id: str) -> None:
@@ -53,11 +51,18 @@ class DagDispatcher:
         if parent.get("plan_status") != "approved":
             return
         plan = parent.get("plan") or {}
-        limit = min(self.max_concurrent, int(plan.get("max_concurrent", self.max_concurrent)))
+        try:
+            plan_limit = int(plan.get("max_concurrent", self.max_concurrent))
+        except (TypeError, ValueError):
+            plan_limit = self.max_concurrent
+        limit = max(1, min(self.max_concurrent, plan_limit))
 
-        # Prune dead worker refs
+        # Prune dead worker refs and count both live threads and ledger-running subtasks (e.g. File/Manual awaiting collect)
         rec["workers"] = {sid: th for sid, th in rec["workers"].items() if th.is_alive()}
-        while len(rec["workers"]) < limit:
+        subs = self.station.relay.get_subtasks(parent_id)
+        in_flight = set(rec["workers"]) | {s["id"] for s in subs if s["state"] == "running"}
+
+        while len(in_flight) < limit:
             sub, dispatch_id = self.station.relay.claim_next_ready_subtask(parent_id, user_key=self.user_key)
             if sub is None:
                 break
@@ -68,7 +73,47 @@ class DagDispatcher:
                 daemon=True,
             )
             rec["workers"][sub_id] = th
-            th.start()
+            in_flight.add(sub_id)
+            try:
+                th.start()
+            except Exception as exc:
+                rec["workers"].pop(sub_id, None)
+                in_flight.discard(sub_id)
+                try:
+                    cur = self.station.relay.resume(resume_id=sub_id)
+                    if cur.get("state") == "running" and cur.get("active_dispatch") == dispatch_id:
+                        self.station.relay.change(
+                            sub_id, sub["coordinator"], "pause",
+                            progress=cur["progress"],
+                            done=f"子任务线程启动失败：{exc}",
+                            next_step="核对运行环境后再恢复计划",
+                        )
+                except Exception:
+                    pass
+                self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 线程启动失败：{exc}", rec)
+                raise
+            self._notify()
+
+    def on_subtask_merged(self, sub_id: str) -> None:
+        with self._lock:
+            if self.station.registry.closed:
+                return
+            sub = self.station.relay.resume(resume_id=sub_id)
+            parent_id = sub.get("parent_id") if isinstance(sub, dict) else None
+            if not parent_id:
+                return
+            parent = self.station.relay.resume(resume_id=parent_id)
+            if parent.get("plan_status") != "approved":
+                return
+            if self.station.relay.complete_parent_if_ready(parent_id):
+                self._notify()
+                return
+            rec = self._parents.get(parent_id)
+            if rec is None:
+                rec = {"cancel": threading.Event(), "paused": threading.Event(), "workers": {}}
+                self._parents[parent_id] = rec
+            if not rec["cancel"].is_set() and not rec["paused"].is_set():
+                self._schedule_ready_locked(parent_id)
             self._notify()
 
     def _trip_breaker_locked(self, parent_id: str, reason: str, rec: dict) -> None:
@@ -81,9 +126,10 @@ class DagDispatcher:
         self._notify()
 
     def _run_subtask(self, parent_id: str, sub_id: str, actor: str, dispatch_id: str, rec: dict) -> None:
+        me = threading.current_thread()
         try:
             with self._lock:
-                if rec["cancel"].is_set() or self.station.registry.closed:
+                if rec["cancel"].is_set() or rec["paused"].is_set() or self.station.registry.closed:
                     return
                 try:
                     adapter = self.station.dispatcher.resolve(actor)
@@ -129,10 +175,10 @@ class DagDispatcher:
                 return
 
             with self._lock:
-                if rec["cancel"].is_set() or self.station.registry.closed:
+                if rec["cancel"].is_set() or rec["paused"].is_set() or self.station.registry.closed:
                     return
                 parent = self.station.relay.resume(resume_id=parent_id)
-                if parent.get("plan_status") == "aborted":
+                if parent.get("plan_status") != "approved":
                     return
                 cur = self.station.relay.resume(resume_id=sub_id)
                 if cur.get("state") != "running" or cur.get("active_dispatch") != dispatch_id:
@@ -150,7 +196,7 @@ class DagDispatcher:
                             next_step="",
                         )
                     else:
-                        # File / Manual adapters wait for external collect; do not auto-fail
+                        # File / Manual adapters wait for external collect + merge
                         self._notify()
                         return
 
@@ -180,8 +226,9 @@ class DagDispatcher:
                     self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 校验失败：{exc}", rec)
         finally:
             with self._lock:
-                rec["workers"].pop(sub_id, None)
-                if not rec["cancel"].is_set() and not rec["paused"].is_set():
+                if rec["workers"].get(sub_id) is me:
+                    rec["workers"].pop(sub_id, None)
+                if self._parents.get(parent_id) is rec and not rec["cancel"].is_set() and not rec["paused"].is_set():
                     try:
                         self._schedule_ready_locked(parent_id)
                     except Exception:
@@ -202,7 +249,7 @@ class DagDispatcher:
             if rec is not None:
                 rec["cancel"].set()
                 rec["paused"].set()
-                workers = list(rec["workers"].values())
+                workers = [th for th in rec["workers"].values() if th.ident is not None]
             if not self.station.registry.closed:
                 self.station.relay.abort_plan(parent_id, user_key=self.user_key)
             self._notify()
@@ -215,7 +262,7 @@ class DagDispatcher:
             for rec in self._parents.values():
                 rec["cancel"].set()
                 rec["paused"].set()
-                workers.extend(rec["workers"].values())
+                workers.extend(th for th in rec["workers"].values() if th.ident is not None)
             self._parents.clear()
         for th in workers:
             th.join(1.5)

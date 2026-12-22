@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.1 (2026-12-22)
+
+### Fixed (Ledger Consistency, DAG Scheduler & Roundtable Hardening)
+- **Block plan replacement after subtask materialization (`relay.py`)**: `set_plan` and `append_discussion(..., proposed_plan=...)` now reject overwriting a plan once subtasks exist or `plan_status` is `approved`/`paused`/`completed`/`aborted`.
+- **Protect completed/aborted plans (`relay.py`)**: `abort_plan` now refuses to transition from `completed` or `aborted`.
+- **Enforce concurrency bound for File/Manual subtasks & close manual merge loop (`scheduler.py`, `studio.py`)**: `DagDispatcher._schedule_ready_locked` now counts ledger-`running` subtasks (including `File`/`Manual` awaiting external collection) toward `max_concurrent`; added `DagDispatcher.on_subtask_merged()` invoked by `Studio.run` on `merge` so downstream subtasks and parent completion advance automatically after manual verification.
+- **Thread-start rollback, restart race & breaker sibling guard (`scheduler.py`)**: `start_parent` blocks restarting while prior workers are still alive and creates fresh per-run `cancel`/`paused` events; `th.start()` failure rolls back the claimed subtask to `paused`, trips the breaker, and `close()`/`abort_parent()` skip `join()` on unstarted threads; `_run_subtask` skips auto-merge once `paused` or `plan_status != "approved"`; `finally` pops only its own thread entry.
+- **Roundtable convergence & nonce framing (`roundtable.py`)**: `critique` now resets prior approvals in `check_convergence`; `format_discussion_context` preserves the closing `</peer_output_...>` nonce tag under truncation and sanitizes header tokens; `sanitize_peer_content` strips OSC/C1 control sequences and lone surrogates.
+- **UI & Packaging (`studio.js`, `install.py`)**: `syncPoll()` now checks `r.version > s.version` to prevent out-of-order poll regressions; `install.py` now bundles `README.en.md`.
+- **Tests**: Added `test_v031.py` covering all 7 P1 and P2 fixes.
+
 ## v0.3.0 (2026-12-22)
 
 ### Added

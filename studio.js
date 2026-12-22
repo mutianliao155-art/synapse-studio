@@ -29,7 +29,7 @@ function syncPoll(){
     const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({action:'view',version:s.version})})
     if(!res.ok)return
     const r=await res.json()
-    if(r.version!==s.version){
+    if(r.version>s.version){
      const keepId=modal.open&&!modal.querySelector('form')?openDetailId:null
      s=r
      render()

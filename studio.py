@@ -303,6 +303,8 @@ class Studio:
                             override_reason=d.get("override_reason", ""),
                             require_evidence=bool(d.get("require_evidence", False)),
                         )
+                        if self.dag is not None:
+                            self.dag.on_subtask_merged(i)
                         result["evidence_check"] = check
                     elif action == "discuss":
                         entry = d.get("entry") or {

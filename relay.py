@@ -97,11 +97,13 @@ class Relay:
                 t = self.resume(resume_id=task_id)
                 if "id" not in t:
                     raise KeyError(task_id)
-                t.setdefault("discussion", []).append(clean)
-                if norm_plan is not None and t.get("plan_status", "none") in ("none", "draft", "converged", "paused"):
+                if norm_plan is not None:
+                    if t.get("plan_status", "none") in ("approved", "paused", "completed", "aborted") or self._get_subtasks_locked(task_id):
+                        raise ValueError("cannot replace plan after subtasks have been materialized")
                     t["plan"] = norm_plan
                     t["plan_status"] = "draft"
                     t["plan_sha256"] = canonical_plan_sha256(norm_plan)
+                t.setdefault("discussion", []).append(clean)
                 self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), task_id))
                 self.db.commit()
                 return t
@@ -120,8 +122,8 @@ class Relay:
                 t = self.resume(resume_id=task_id)
                 if "id" not in t:
                     raise KeyError(task_id)
-                if t.get("plan_status", "none") in ("approved", "completed"):
-                    raise ValueError("cannot overwrite approved or completed plan")
+                if t.get("plan_status", "none") in ("approved", "paused", "completed", "aborted") or self._get_subtasks_locked(task_id):
+                    raise ValueError("cannot overwrite plan after approval or subtask materialization")
                 t["plan"] = norm
                 t["plan_status"] = status
                 t["plan_sha256"] = sha
@@ -299,6 +301,9 @@ class Relay:
                 t = self.resume(resume_id=parent_id)
                 if "id" not in t:
                     raise KeyError(parent_id)
+                cur_status = t.get("plan_status", "none")
+                if cur_status in ("completed", "aborted"):
+                    raise ValueError(f"cannot abort plan from {cur_status}")
                 t["plan_status"] = "aborted"
                 if t["state"] in ("running", "authorized"):
                     t["state"] = "paused"

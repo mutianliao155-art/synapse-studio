@@ -14,7 +14,8 @@ MAX_ROUNDS_CAP = 6
 MAX_TURN_OUTPUT_BYTES = 8192
 MAX_DISCUSSION_CONTEXT_BYTES = 24576
 KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+CTRL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def utc_now_iso() -> str:
@@ -26,16 +27,27 @@ def canonical_plan_sha256(plan: dict) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _clean_header_token(val: str) -> str:
+    s = ANSI_ESCAPE.sub("", str(val or ""))
+    s = CTRL_CHARS.sub("", s).replace("\r", " ").replace("\n", " ").strip()
+    return "".join(ch for ch in s if not (0xD800 <= ord(ch) <= 0xDFFF))
+
+
 def sanitize_peer_content(text: str, max_bytes: int = MAX_TURN_OUTPUT_BYTES) -> str:
     if not isinstance(text, str):
         raise ValueError("discussion content must be a string")
-    cleaned = ANSI_ESCAPE.sub("", text).replace("\x00", "").strip()
+    cleaned = ANSI_ESCAPE.sub("", text)
+    cleaned = CTRL_CHARS.sub("", cleaned)
+    cleaned = "".join(ch for ch in cleaned if not (0xD800 <= ord(ch) <= 0xDFFF)).strip()
     if not cleaned:
         raise ValueError("discussion content required")
     encoded = cleaned.encode("utf-8")
     if len(encoded) > max_bytes:
         suffix = f"...[TRUNCATED {len(encoded) - max_bytes} BYTES]"
-        budget = max(0, max_bytes - len(suffix.encode("utf-8")))
+        suffix_b = suffix.encode("utf-8")
+        if len(suffix_b) >= max_bytes:
+            return encoded[:max_bytes].decode("utf-8", errors="ignore")
+        budget = max_bytes - len(suffix_b)
         cleaned = encoded[:budget].decode("utf-8", errors="ignore") + suffix
     return cleaned
 
@@ -50,18 +62,23 @@ def format_discussion_context(entries: list[dict], *, max_bytes: int = MAX_DISCU
     )
     lines = []
     used = len(header.encode("utf-8"))
+    trunc_tail = f"\n...[CONTEXT_TRUNCATED]\n{close_tag}\n"
+    trunc_tail_bytes = len(trunc_tail.encode("utf-8"))
     for item in entries:
+        actor = _clean_header_token(item.get("actor", "")).replace(close_tag, "[ESCAPED_TAG]").replace(open_tag, "[ESCAPED_TAG]")
+        stance = _clean_header_token(item.get("stance", ""))
+        rnd = item.get("round")
         body = str(item.get("content", "")).replace(close_tag, "[ESCAPED_TAG]").replace(open_tag, "[ESCAPED_TAG]")
-        block = (
-            f"[round {item.get('round')} | {item.get('actor')} | {item.get('stance')}]\n"
-            f"{open_tag}\n{body}\n{close_tag}\n"
-        )
+        prefix = f"[round {rnd} | {actor} | {stance}]\n{open_tag}\n"
+        suffix = f"\n{close_tag}\n"
+        block = prefix + body + suffix
         size = len(block.encode("utf-8"))
         if used + size > max_bytes:
-            rem = max_bytes - used - 48
-            if rem > 32:
-                truncated = block.encode("utf-8")[:rem].decode("utf-8", errors="ignore")
-                lines.append(truncated + "\n...[CONTEXT_TRUNCATED]\n")
+            prefix_b = len(prefix.encode("utf-8"))
+            rem = max_bytes - used - prefix_b - trunc_tail_bytes
+            if rem > 16:
+                truncated_body = body.encode("utf-8", errors="ignore")[:rem].decode("utf-8", errors="ignore")
+                lines.append(prefix + truncated_body + trunc_tail)
             break
         lines.append(block)
         used += size
@@ -75,7 +92,10 @@ def validate_entry(entry: dict) -> dict:
     if type(rnd) is not int or not 1 <= rnd <= MAX_ROUNDS_CAP:
         raise ValueError(f"round must be an integer between 1 and {MAX_ROUNDS_CAP}")
     actor = entry.get("actor", "")
-    if not isinstance(actor, str) or not 0 < len(actor.strip()) <= 64 or "\x00" in actor:
+    if not isinstance(actor, str):
+        raise ValueError("invalid discussion actor")
+    actor_clean = _clean_header_token(actor)
+    if not 0 < len(actor_clean) <= 64 or actor_clean != actor.strip():
         raise ValueError("invalid discussion actor")
     stance = entry.get("stance", "")
     if stance not in STANCES:
@@ -84,7 +104,7 @@ def validate_entry(entry: dict) -> dict:
     ts = entry.get("time") or utc_now_iso()
     if not isinstance(ts, str) or not ts.strip():
         raise ValueError("invalid timestamp")
-    return dict(round=rnd, actor=actor.strip(), stance=stance, content=content, time=ts.strip())
+    return dict(round=rnd, actor=actor_clean, stance=stance, content=content, time=ts.strip())
 
 
 def check_convergence(entries: list[dict], participants: list[str], max_rounds: int = 3) -> tuple[bool, str | None]:
@@ -94,7 +114,7 @@ def check_convergence(entries: list[dict], participants: list[str], max_rounds: 
     max_round_seen = 0
     for idx, item in enumerate(entries):
         max_round_seen = max(max_round_seen, int(item.get("round", 0)))
-        if item.get("stance") in ("propose", "revise"):
+        if item.get("stance") in ("propose", "revise", "critique"):
             last_reset = idx
     approvals = {
         item.get("actor")
