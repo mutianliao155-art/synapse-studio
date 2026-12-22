@@ -1,5 +1,7 @@
 # Synapse Studio · 协同工坊（v0.1.0）
 
+**中文说明** | [English](README.en.md)
+
 轻量、离线优先、零第三方运行时依赖的多 AI Agent 协同工作台。用纯 Python 3.10+ 标准库与 SQLite 提供任务账本、断点交接、受控派发、结果回收与跨入口接力能力。
 
 ## 快速开始

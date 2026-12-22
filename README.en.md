@@ -1,0 +1,64 @@
+# Synapse Studio (v0.1.0)
+
+[中文说明](README.md) | **English**
+
+A lightweight, local-first, zero-dependency multi-AI Agent collaboration workbench. Built purely on the Python 3.10+ standard library and SQLite, it provides a durable task ledger, checkpoint handoffs, controlled dispatch, verified result collection, and a cross-entry relay CLI.
+
+## Quick Start
+
+- **Requirements**: Python 3.10+ (with SQLite) and a modern browser. No admin rights, API keys, third-party packages, or background daemons required.
+- **Launch directly**: Double-click `Start.cmd` on Windows, or run:
+  ```bash
+  python -B -E -S -X utf8 studio.py
+  ```
+  The server binds only to an ephemeral `127.0.0.1` port with a random session token. Do not expose or share the launch URL.
+- **Standalone install**: Double-click `Install.cmd` to install into `Synapse Studio App` under your user home directory, or run:
+  ```bash
+  python -B -E -S -X utf8 install.py "target-new-directory"
+  ```
+  The installer copies only runtime files and refuses to overwrite an existing directory. Program files and station data (defaulting to `Synapse Studio` under your home directory) are stored separately.
+
+## Core Features
+
+1. **Demo Mode & Isolated Multi-Station Storage**
+   - Try the workbench immediately with **Demo Mode** (temporary directory with sample agents and tasks, cleaned up on exit), or create/open isolated local station directories.
+   - Includes `minimal`, `personal`, and `office` member templates, config import/export, and consistent SQLite snapshot backup/restore to new directories.
+2. **Read-Only Environment & Agent Discovery (`discovery.py`)**
+   - Both the UI and `python -B -E -S -X utf8 discovery.py` share the same read-only metadata probe.
+   - Scans only `SYNAPSE_AGENT_DIRS`, `PATH`, and common local installation paths (allowing verified local symlinks/junctions such as nvm, Scoop, and WinGet while blocking UNC shares and mapped network drives). Never executes candidate binaries, makes network requests, or reads credentials. Candidates are registered as `manual` members only after explicit user confirmation.
+3. **Standard Adapters & Verified Result Collection (`adapters.py`)**
+   - Supports `mock`, `manual`, `file`, and `cli` adapters with a unique `dispatch_id` envelope recorded on active runs.
+   - The `file` adapter writes `<dispatch_id>.task.json` into `data/deliveries/`. Collecting results via the UI or `action="collect"` reads `<dispatch_id>.result.json` (or pasted JSON) and strictly validates `task_id`, `dispatch_id`, path boundaries, and state transitions—rejecting stale receipts and path traversal.
+4. **Controlled External CLI Runner (Disabled by Default)**
+   - `cli` stays disabled unless the host explicitly configures a runner or provides a local private `config/cli_allowlist.private.json`.
+   - Enforces explicit per-agent allowlists with absolute local executable paths and `argv` arrays, runs with `shell=False`, passes task JSON via `stdin`, and supports timeout termination. Non-zero exits, invalid JSON, or mismatched `dispatch_id` receipts safely transition the task back to `paused` with no automatic retry or merge. `*.private.json` files are excluded from exports and Git.
+5. **Cross-Entry Relay CLI (`cli.py`)**
+   - Lets any external Agent or script inspect, resume, hand off, and recover tasks cleanly (pass `--station <dir>` or set `SYNAPSE_STATION_DIR`, add `--brief` for a one-line summary):
+     ```bash
+     python -B -E -S -X utf8 cli.py --station "station-dir" list
+     python -B -E -S -X utf8 cli.py --station "station-dir" --brief resume "keyword or task ID"
+     python -B -E -S -X utf8 cli.py --station "station-dir" status <task_id>
+     python -B -E -S -X utf8 cli.py --station "station-dir" handoff <task_id> --from A --to B --reason "handoff reason"
+     python -B -E -S -X utf8 cli.py --station "station-dir" recover <task_id> --to B --reason "offline recovery" --confirm
+     ```
+   - `list`, `status`, and `resume` open the ledger strictly read-only and never mutate state or auto-create tasks.
+
+## Testing & Verification
+
+- **Unit tests**:
+  ```bash
+  python -B -E -S -X utf8 -m unittest discover -v
+  ```
+- **Optional Chrome E2E acceptance** (requires Playwright for Python and Chrome/Chromium; optionally set `SYNAPSE_CHROME_EXE`):
+  ```bash
+  python -B -X utf8 ui_checks.py
+  ```
+
+## Security Notes
+
+- Station data is stored as plaintext JSON/SQLite for trusted single-user local workflows; it does not provide multi-tenant isolation.
+- Confirming completion (`merge`) updates only the local task ledger and never runs `git merge` or `git push`.
+
+## License
+
+[MIT](LICENSE)
