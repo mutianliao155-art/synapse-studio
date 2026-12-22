@@ -29,7 +29,8 @@ def check(root):
         except HTTPError as e:
             assert e.code == 403
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(channel="chrome",headless=True)
+            exe = os.environ.get("SYNAPSE_CHROME_EXE")
+            browser = pw.chromium.launch(executable_path=exe, headless=True) if exe else pw.chromium.launch(channel="chrome", headless=True)
             p=browser.new_page(viewport={"width":1366,"height":850})
             p.set_default_timeout(3500)
             errors=[]
@@ -176,6 +177,32 @@ def check(root):
             p.locator("dialog .paused").wait_for()
             assert "CLI" in p.inner_text("dialog .error")
             assert "授权此任务" in p.inner_text("dialog")
+            click("关闭")
+            click("Agent 管理")
+            click("＋ 添加成员")
+            fill("name","文件员")
+            p.select_option("dialog [name=adapter]","file")
+            submit()
+            wait("文件员")
+            click("任务中心")
+            click("＋ 新建任务")
+            fill("project","P62")
+            fill("title","回收测试")
+            p.select_option("dialog [name=actor]","文件员")
+            collect_id=submit()["selected"]
+            with p.expect_response("**/api"):
+                click("授权此任务")
+            with p.expect_response("**/api") as disp_resp:
+                click("开始派发")
+            disp_receipt=disp_resp.value.json()["receipt"]
+            Path(disp_receipt["result_path"]).write_text(
+                json.dumps({"task_id":collect_id,"dispatch_id":disp_receipt["dispatch_id"],"outcome":"deliver","done":"文件回收通过"},ensure_ascii=False),
+                encoding="utf8")
+            click("回收结果")
+            collected=submit()
+            assert collected["receipt"]["outcome"]=="deliver"
+            p.locator("dialog .awaiting_user").wait_for()
+            assert "文件回收通过" in p.inner_text("dialog")
             click("关闭")
             assert not errors,errors
             click("退出工坊")

@@ -75,13 +75,13 @@ function detail(id,receipt){
  const t=s.tasks.find(t=>t.id===id),st=t.state,valid=active().includes(t.coordinator)
  let body='<small>'+esc(t.project+' / '+t.coordinator+' / '+t.id)+'</small><div class="row">'+tag(st)+'<b>'+t.progress+'%</b></div><p>'+esc(t.done)+'</p><p>'+esc(t.next_step)+'</p>'
  if(!receipt && st==='running' && s.agents.find(a=>a.name===t.coordinator)?.adapter==='manual')receipt={text:JSON.stringify(t,null,2)}
- if(receipt)body+='<pre>'+esc(receipt.text||receipt.path||'模拟派发成功')+'</pre>'
+ if(receipt)body+='<pre>'+esc(receipt.text||(receipt.result_path?receipt.path+'\n结果回收路径：'+receipt.result_path:receipt.path)||(receipt.outcome?'已回收：'+receipt.outcome+' ('+receipt.progress+'%)':'模拟派发成功'))+'</pre>'
  body+='<div class="row">'
  if(valid){
  if(t.progress===100&&['pending','paused','authorized'].includes(st))body+=primary('提交已有成果复核','review',id)
  else if(['pending','paused'].includes(st))body+=primary('授权此任务','authorize',id)
  if(st==='authorized'&&t.progress<100)body+=primary('开始派发','dispatch',id)
- if(st==='running')body+=btn('保存断点','pause',id)+primary('提交验收','deliver',id)
+ if(st==='running')body+=btn('回收结果','collect',id)+btn('保存断点','pause',id)+primary('提交验收','deliver',id)
  if(st==='awaiting_user')body+=primary('人工确认完成','merge',id)
  }
  if(st!=='merged'&&(!valid||['pending','paused','authorized'].includes(st)))body+=btn(valid?'交接协调者':'恢复任务',valid?'handoff':'recover',id)
@@ -117,6 +117,11 @@ document.addEventListener('click',e=>{
  if(!choices.length){modal.querySelector('.error').textContent='请先在 Agent 管理中启用其他成员';return}
  return form('确认交接',op,select('接任成员','target',choices)+field('交接原因','reason')+'<p>请确认原执行已停止。接任后需重新授权。</p>','确认交接',v)
  }
+ if(op==='collect'){
+ const t=s.tasks.find(x=>x.id===v),ad=s.agents.find(a=>a.name===t.coordinator)?.adapter
+ const hint=ad==='file'?'<p>留空将自动读取交付目录中的 <code>'+esc(t.active_dispatch||'')+'.result.json</code>，也可直接粘贴结果 JSON：</p>':'<p>粘贴标准结果 JSON（含 outcome、done，暂停时含 progress 和 next_step）：</p>'
+ return form('回收执行结果','collect',hint+'<label>结果 JSON'+(ad==='file'?'（可选）':'')+'<textarea name="result" rows="6" '+(ad==='file'?'':'required')+' placeholder=\'{"outcome":"deliver","done":"已完成"}\'></textarea></label>','确认回收',v)
+ }
  if(op==='pause'||op==='deliver')return form(b.textContent,op,field('已完成工作','done')+(op==='pause'?field('当前进度（0–99）','progress',s.tasks.find(t=>t.id===v).progress,'type="number" min="0" max="99" required')+field('下一步','next_step'):''),'确认',v)
  const prompts={review:'确认沿用已有成果并提交人工复核？不会重新派发。',remove:'确认移除此成员？该名称将保留为退役身份。',authorize:'确认授权当前协调者处理此任务？',dispatch:'确认派发？文件适配器将写入本地交付目录。',merge:'确认验收完成？仅更新本地账本，不执行 Git 合并。',quit:'确认关闭独立工坊服务？'}
  if(prompts[op]&&!confirm(prompts[op]))return
@@ -126,6 +131,7 @@ modal.addEventListener('submit',e=>{
  e.preventDefault()
  const op=e.target.dataset.action,d=Object.fromEntries(new FormData(e.target))
  for(const k of ['roles','capabilities'])if(k in d)d[k]=d[k].split(/[,，]/).map(x=>x.trim()).filter(Boolean)
+ if(op==='collect'){if(d.result&&d.result.trim())d.result=d.result.trim();else delete d.result}
  if(op==='pause'||op==='deliver')d.progress=Number(d.progress??100)
  api(op,d)
 })
