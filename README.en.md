@@ -1,4 +1,4 @@
-# Synapse Studio (v0.1.1)
+# Synapse Studio (v0.1.2)
 
 [中文说明](README.md) | **English**
 
@@ -32,6 +32,7 @@ A lightweight, local-first, zero-dependency multi-Agent task ledger and controll
 4. **Controlled External CLI Runner (Disabled by Default)**
    - `cli` stays disabled unless the host explicitly configures a runner or provides a local private `config/cli_allowlist.private.json`.
    - Enforces explicit per-agent allowlists with absolute local executable paths and `argv` arrays, runs with `shell=False`, passes task JSON via `stdin`, and supports timeout termination. Non-zero exits, invalid JSON, or mismatched `dispatch_id` receipts safely transition the task back to `paused` with no automatic retry or merge. `*.private.json` files are excluded from exports and Git.
+   - Passes a minimal safe environment by default; for tools that need extra variables (e.g., Node-based CLIs on Windows), explicitly add `"env_passthrough": ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"]` to the allowlist entry. Quitting Studio does not kill an already running background CLI process; it may run until its configured `timeout`.
 5. **Cross-Entry Relay CLI (`cli.py`)**
    - Lets any external Agent or script inspect, resume, hand off, and recover tasks cleanly (pass `--station <dir>` or set `SYNAPSE_STATION_DIR`, add `--brief` for a one-line summary):
      ```bash

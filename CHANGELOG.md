@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.2 (2026-12-22)
+
+### Fixed
+- **Async CLI receipt & live UI polling (P2-1)**: Added explicit `text` to `dispatched_async` receipts, added `dispatched_async` handling in `studio.js` (no longer falls back to "模拟派发成功"), and added 1s `view` polling while background CLI tasks are running so the UI and open task modal refresh automatically with the latest `version`.
+- **Conflict-button guard during async CLI runs (P2-2)**: Tracked active background dispatches in `Studio.state()["async_tasks"]`; while running asynchronously, the UI hides「回收结果 / 保存断点 / 提交验收」and keeps only「暂停（放弃后台回执）」with an explicit notice.
+- **Unified sync/async dispatch path (P3)**: Extracted `Dispatcher.prepare_dispatch` and `Dispatcher.finalize_dispatch` so synchronous and asynchronous CLI dispatches share capability checks, `user_key` checks, and failure pause messages.
+- **Worker & thread-start hardening (P3)**: Guarded background worker `resume`/`pause`/`finalize` calls with `try/except`, added rollback if `Thread.start()` fails, cleared `async_tasks` on cancel/close, and moved `scan` (`discovery.discover()`) outside `Studio._lock`.
+
+### Docs & Tests
+- Added `env_passthrough` example (e.g. `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA` for Node-based Windows CLIs) and quit behavior note to `README.md` / `README.en.md`.
+- Added `test_v012.py` covering async receipt text, worker exception/invalid-receipt fallback, stale-version conflict flow, manual pause cancellation, and lock-free `scan`.
+
 ## v0.1.1 (2026-12-22)
 
 ### Fixed

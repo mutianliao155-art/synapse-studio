@@ -1,5 +1,5 @@
 const $=s=>document.querySelector(s), main=$('main'), modal=$('dialog'), token=location.hash.slice(1)
-let s={}, page=0, timer, busy=false
+let s={}, page=0, timer, pollTimer, openDetailId=null, busy=false
 const names=['工作概览','任务中心','Agent 管理','协作记录','工作站管理','备份与迁移']
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M5 3h14v18H5zM8 9h8M8 14h8','M16 21v-3a7 5 0 0 0-14 0v3M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4q7 4 0 7M18 14q5 1 4 7','M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v6l4 2','M2 4h20v13H2zM12 17v4M7 21h10','M4 10v11h16V10M2 4h20v6H2zM9 14h6']
 const states={pending:'待处理',authorized:'已授权',running:'执行中',paused:'已暂停',awaiting_user:'待确认',merged:'已完成',active:'可用',disabled:'停用',unavailable:'不可用'}
@@ -15,9 +15,33 @@ const card=body=>'<section class="card">'+body+'</section>'
 const base=p=>p.split(/[\\/]/).pop()
 function message(txt){clearTimeout(timer);$('#notice').textContent=txt;timer=setTimeout(()=>$('#notice').textContent='',4500)}
 function show(title,html){
+ openDetailId=null
  modal.innerHTML='<div class="row between"><h2>'+esc(title)+'</h2>'+btn('关闭','close','','link')+'</div><div class="error"></div>'+html
  if(!modal.open)modal.showModal()
  modal.scrollTop=0
+}
+function syncPoll(){
+ const hasAsync=Boolean(s.root&&(s.async_tasks||[]).some(id=>s.tasks?.some(t=>t.id===id&&t.state==='running')))
+ if(hasAsync&&!pollTimer){
+  pollTimer=setInterval(async()=>{
+   if(busy)return
+   try{
+    const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({action:'view',version:s.version})})
+    if(!res.ok)return
+    const r=await res.json()
+    if(r.version!==s.version){
+     const keepId=modal.open&&!modal.querySelector('form')?openDetailId:null
+     s=r
+     render()
+     if(keepId&&s.tasks?.some(t=>t.id===keepId))detail(keepId)
+    }else if(!(r.async_tasks||[]).some(id=>r.tasks?.some(t=>t.id===id&&t.state==='running'))){
+     clearInterval(pollTimer);pollTimer=null
+    }
+   }catch(_){}
+  },1000)
+ }else if(!hasAsync&&pollTimer){
+  clearInterval(pollTimer);pollTimer=null
+ }
 }
 function form(title,action,body,label='保存',id=''){
  show(title,`<form data-action="${action}">${id?'<input type="hidden" name="id" value="'+esc(id)+'">':''}${body}<button class="primary">${label}</button></form>`)
@@ -67,25 +91,28 @@ function render(){
  if(page===4)html+=card('<h2>当前工作站</h2>'+esc(s.root)+'<small>'+s.identity+'</small>')+stations()
  if(page===5)html+='<div class="grid">'+card('<h2>成员配置</h2><p>只导出成员、状态与能力，不含任务。新建工作站时可导入。</p>'+btn('导出配置','export'))+card('<h2>任务快照</h2><p>包含成员和任务账本，不含交付文件。仅恢复到新目录。</p><div class="row">'+primary('创建备份','backup')+btn('恢复备份','restore')+'</div>')+'</div>'+card('当前目录　'+esc(s.root)+(s.demo?'　体验数据及备份会在退出后删除。':''))
  main.innerHTML=html
+ syncPoll()
 }
 function historyOf(t){
  return t.coordinator_history.map(h=>'<p>'+esc(h.from+' → '+h.to+' · '+h.reason)+'<small>'+esc(h.time)+'</small></p>').join('')+t.checkpoints.map(c=>'<p>'+esc(c.actor+' · '+c.progress+'% · '+c.done)+'</p>').join('')
 }
 function detail(id,receipt){
- const t=s.tasks.find(t=>t.id===id),st=t.state,valid=active().includes(t.coordinator)
+ const t=s.tasks.find(t=>t.id===id),st=t.state,valid=active().includes(t.coordinator),isAsync=st==='running'&&(s.async_tasks||[]).includes(id)
  let body='<small>'+esc(t.project+' / '+t.coordinator+' / '+t.id)+'</small><div class="row">'+tag(st)+'<b>'+t.progress+'%</b></div><p>'+esc(t.done)+'</p><p>'+esc(t.next_step)+'</p>'
  if(!receipt && st==='running' && s.agents.find(a=>a.name===t.coordinator)?.adapter==='manual')receipt={text:JSON.stringify(t,null,2)}
- if(receipt)body+='<pre>'+esc(receipt.text||(receipt.result_path?receipt.path+'\n结果回收路径：'+receipt.result_path:receipt.path)||(receipt.outcome?'已回收：'+receipt.outcome+' ('+receipt.progress+'%)':'模拟派发成功'))+'</pre>'
+ if(receipt)body+='<pre>'+esc(receipt.text||(receipt.status==='dispatched_async'?'已提交后台 CLI（dispatch_id='+(receipt.dispatch_id||'')+'），完成后自动回收':(receipt.result_path?receipt.path+'\n结果回收路径：'+receipt.result_path:receipt.path)||(receipt.outcome?'已回收：'+receipt.outcome+' ('+receipt.progress+'%)':'模拟派发成功')))+'</pre>'
+ if(isAsync&&(!receipt||receipt.status!=='dispatched_async'))body+='<pre>后台 CLI 执行中，完成后自动回收；暂停将放弃本次后台回执。</pre>'
  body+='<div class="row">'
  if(valid){
  if(t.progress===100&&['pending','paused','authorized'].includes(st))body+=primary('提交已有成果复核','review',id)
  else if(['pending','paused'].includes(st))body+=primary('授权此任务','authorize',id)
  if(st==='authorized'&&t.progress<100)body+=primary('开始派发','dispatch',id)
- if(st==='running')body+=btn('回收结果','collect',id)+btn('保存断点','pause',id)+primary('提交验收','deliver',id)
+ if(st==='running')body+=isAsync?btn('暂停（放弃后台回执）','pause',id):btn('回收结果','collect',id)+btn('保存断点','pause',id)+primary('提交验收','deliver',id)
  if(st==='awaiting_user')body+=primary('人工确认完成','merge',id)
  }
  if(st!=='merged'&&(!valid||['pending','paused','authorized'].includes(st)))body+=btn(valid?'交接协调者':'恢复任务',valid?'handoff':'recover',id)
  show(t.title,body+'</div><h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
+ openDetailId=id
 }
 document.addEventListener('input',e=>{
  if(['search','filter'].includes(e.target.id))$('#list').innerHTML=tasks(s.tasks.filter(t=>(!$('#filter').value||t.state===$('#filter').value)&&[t.id,t.project,t.title,t.coordinator].join(' ').toLowerCase().includes($('#search').value.toLowerCase())))
@@ -122,7 +149,7 @@ document.addEventListener('click',e=>{
  const hint=ad==='file'?'<p>留空将自动读取交付目录中的 <code>'+esc(t.active_dispatch||'')+'.result.json</code>，也可直接粘贴结果 JSON：</p>':'<p>粘贴标准结果 JSON（含 outcome、done，暂停时含 progress 和 next_step）：</p>'
  return form('回收执行结果','collect',hint+'<label>结果 JSON'+(ad==='file'?'（可选）':'')+'<textarea name="result" rows="6" '+(ad==='file'?'':'required')+' placeholder=\'{"outcome":"deliver","done":"已完成"}\'></textarea></label>','确认回收',v)
  }
- if(op==='pause'||op==='deliver')return form(b.textContent,op,field('已完成工作','done')+(op==='pause'?field('当前进度（0–99）','progress',s.tasks.find(t=>t.id===v).progress,'type="number" min="0" max="99" required')+field('下一步','next_step'):''),'确认',v)
+ if(op==='pause'||op==='deliver'){const isAsync=op==='pause'&&(s.async_tasks||[]).includes(v);return form(b.textContent,op,(isAsync?'<p>暂停将放弃后台 CLI 的本次回执，外部进程可能继续运行至超时。</p>':'')+field('已完成工作','done')+(op==='pause'?field('当前进度（0–99）','progress',s.tasks.find(t=>t.id===v).progress,'type="number" min="0" max="99" required')+field('下一步','next_step'):''),'确认',v)}
  const prompts={review:'确认沿用已有成果并提交人工复核？不会重新派发。',remove:'确认移除此成员？该名称将保留为退役身份。',authorize:'确认授权当前协调者处理此任务？',dispatch:'确认派发？文件适配器将写入本地交付目录。',merge:'确认验收完成？仅更新本地账本，不执行 Git 合并。',quit:'确认关闭独立工坊服务？'}
  if(prompts[op]&&!confirm(prompts[op]))return
  api(op,op==='remove'?{name:v}:{id:v})

@@ -272,7 +272,7 @@ class Dispatcher:
             raise ValueError("unregistered adapter")
         return self.adapters[member.adapter]
 
-    def dispatch(self, task_id, actor, *, capability=None, user_key=None):
+    def prepare_dispatch(self, task_id, actor, *, capability=None, user_key=None):
         member = self.relay.members.active(actor)
         if capability is not None and capability not in member.capabilities:
             raise PermissionError("unsupported capability")
@@ -283,14 +283,9 @@ class Dispatcher:
         task = self.relay.change(task_id, actor, "start", dispatch_id=dispatch_id)
         envelope = task.copy()
         envelope["dispatch_id"] = dispatch_id
-        try:
-            res = adapter.send(envelope)
-        except Exception:
-            # The adapter may already have produced side effects. Never retry automatically.
-            self.relay.change(task_id, actor, "pause", progress=task["progress"],
-                              done=task["done"] or "尚无已确认成果",
-                              next_step="核对适配器回执后再授权")
-            raise
+        return adapter, task, dispatch_id, envelope
+
+    def finalize_dispatch(self, task_id, actor, task, dispatch_id, res, *, user_key=None):
         if isinstance(res, dict) and "auto_result" in res:
             try:
                 collected = self.collect(task_id, actor, res["auto_result"],
@@ -304,6 +299,20 @@ class Dispatcher:
                             dispatch_id=dispatch_id, outcome="failed",
                             progress=task["progress"], error=str(exc))
         return res
+
+    def dispatch(self, task_id, actor, *, capability=None, user_key=None):
+        adapter, task, dispatch_id, envelope = self.prepare_dispatch(
+            task_id, actor, capability=capability, user_key=user_key
+        )
+        try:
+            res = adapter.send(envelope)
+        except Exception:
+            # The adapter may already have produced side effects. Never retry automatically.
+            self.relay.change(task_id, actor, "pause", progress=task["progress"],
+                              done=task["done"] or "尚无已确认成果",
+                              next_step="核对适配器回执后再授权")
+            raise
+        return self.finalize_dispatch(task_id, actor, task, dispatch_id, res, user_key=user_key)
 
     def collect(self, task_id, actor, result=None, *, result_path=None,
                 require_dispatch_id=False, user_key=None):
