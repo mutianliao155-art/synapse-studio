@@ -134,6 +134,52 @@ class Relay:
                 self.db.rollback()
                 raise
 
+    @staticmethod
+    def _subtasks_match_plan(parent_id, existing, norm):
+        expected = norm.get("subtasks") or []
+        if len(existing) != len(expected):
+            return False
+        by_key = {s.get("plan_key"): s for s in existing}
+        if len(by_key) != len(expected):
+            return False
+        id_to_key = {s["id"]: s.get("plan_key") for s in existing}
+        for st in expected:
+            k = st["key"]
+            sub = by_key.get(k)
+            if sub is None:
+                return False
+            expected_title = f"[{parent_id[:6]}:{k}] {st['title'].strip()}"
+            if sub.get("title") != expected_title:
+                return False
+            if not sub.get("coordinator_history") and sub.get("coordinator") != st["assignee"]:
+                return False
+            actual_deps = {id_to_key.get(dep) for dep in sub.get("depends_on", [])}
+            if actual_deps != set(st.get("depends_on", [])):
+                return False
+        return True
+
+    def reset_orphaned_subtasks(self, parent_id, sub_ids, *, user_key):
+        if user_key is not self._key:
+            raise PermissionError("explicit user confirmation required")
+        target_ids = set(sub_ids)
+        if not target_ids:
+            return 0
+        count = 0
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for s in self._get_subtasks_locked(parent_id):
+                    if s["id"] in target_ids and s["state"] == "running" and s["progress"] < 100:
+                        s["state"] = "pending"
+                        s["active_dispatch"] = None
+                        self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(s), s["id"]))
+                        count += 1
+                self.db.commit()
+                return count
+            except BaseException:
+                self.db.rollback()
+                raise
+
     def approve_plan(self, parent_id, *, user_key, expected_sha256=None):
         if user_key is not self._key:
             raise PermissionError("explicit user confirmation required")
@@ -148,6 +194,10 @@ class Relay:
                     if expected_sha256 is not None and t.get("plan_sha256") != expected_sha256:
                         raise ValueError("plan_sha256 mismatch")
                     subs = self._get_subtasks_locked(parent_id)
+                    if subs and t.get("plan"):
+                        norm_cur = validate_plan(t["plan"], active_members=self.members)
+                        if not self._subtasks_match_plan(parent_id, subs, norm_cur):
+                            raise ValueError("existing subtasks do not match current plan; ledger reconciliation required")
                     self.db.commit()
                     return t, subs
                 if cur_status not in ("draft", "converged", "paused"):
@@ -158,6 +208,8 @@ class Relay:
                 if expected_sha256 is not None and actual_sha != expected_sha256:
                     raise ValueError("plan_sha256 mismatch")
                 existing = self._get_subtasks_locked(parent_id)
+                if existing and not self._subtasks_match_plan(parent_id, existing, norm):
+                    raise ValueError("existing subtasks do not match current plan; ledger reconciliation required")
                 if not existing:
                     order = norm["topo_order"]
                     by_key = {st["key"]: st for st in norm["subtasks"]}
@@ -322,6 +374,29 @@ class Relay:
                 self.db.rollback()
                 raise
 
+    def _check_subtask_dispatch_gate_locked(self, sub):
+        parent_id = sub.get("parent_id")
+        if not parent_id:
+            return
+        parent = self.resume(resume_id=parent_id)
+        if "id" not in parent:
+            raise ValueError("parent plan task not found")
+        if parent.get("plan_status") != "approved":
+            raise ValueError(f"cannot dispatch subtask while parent plan is {parent.get('plan_status', 'none')}")
+        subs = self._get_subtasks_locked(parent_id)
+        merged_ids = {s["id"] for s in subs if s["state"] == "merged"}
+        for dep in sub.get("depends_on", []):
+            if dep not in merged_ids:
+                raise ValueError("subtask dependencies not yet merged")
+        plan = parent.get("plan") or {}
+        try:
+            limit = max(1, min(int(plan.get("max_concurrent", 2)), 4))
+        except (TypeError, ValueError):
+            limit = 2
+        active_count = sum(1 for s in subs if s["id"] != sub["id"] and s["state"] in ("authorized", "running"))
+        if active_count >= limit:
+            raise ValueError("parent plan max_concurrent limit reached")
+
     def change(self, task_id, actor, action, *, target=None, reason="", progress=None,
                done="", next_step="", user_key=None, dispatch_id=None, evidence=None, merge_audit=None):
         """Serialize transitions. Authorization is modeled by the trusted offline driver."""
@@ -358,8 +433,12 @@ class Relay:
                 elif action == "review" and state in ("pending","paused","authorized") and t["progress"] == 100:
                     t["state"] = "awaiting_user"
                 elif action == "authorize" and state in ("pending", "paused") and t["progress"] < 100:
+                    if t.get("parent_id"):
+                        self._check_subtask_dispatch_gate_locked(t)
                     t["state"] = "authorized"
                 elif action == "start" and state == "authorized" and t["progress"] < 100:
+                    if t.get("parent_id"):
+                        self._check_subtask_dispatch_gate_locked(t)
                     t["state"] = "running"
                     t["active_dispatch"] = dispatch_id
                     t["dispatched_at"] = datetime.now(timezone.utc).isoformat()

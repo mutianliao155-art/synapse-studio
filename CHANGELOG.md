@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.2 (2026-12-22)
+
+### Fixed (DAG Gate Unification, Legacy Ledger Reconciliation & Edge-Case Hardening)
+- **Legacy mismatched ledger reconciliation (`relay.py`)**: `approve_plan()` now verifies existing materialized subtasks against the current plan (`plan_key`, title, assignee, and `depends_on` graph) and rejects mismatched legacy ledgers instead of silently executing stale subtasks.
+- **Prevent orphaned `running` subtasks after pause/breaker restart (`scheduler.py`, `relay.py`)**: `_run_subtask()` now transitions interrupted `running` subtasks back to `paused` when exiting on `cancel`/`paused`/`plan_status != "approved"`; `start_parent()` also reclaims any orphaned `running` CLI/Mock subtasks left without a live thread via `relay.reset_orphaned_subtasks()` before scheduling.
+- **Unify DAG dispatch & authorization gate (`relay.py`)**: `Relay.change()` now enforces `_check_subtask_dispatch_gate_locked()` on `authorize` and `start` for any DAG subtask (`parent_id` set), blocking bypass of parent `plan_status == "approved"`, unmerged `depends_on`, or `max_concurrent` (including aborted/paused parent plans).
+- **Roundtable budget, lone-surrogate & C1 ANSI hardening (`roundtable.py`)**: Clamped `max_bytes >= 0` in `sanitize_peer_content()` and `format_discussion_context()`, enforced strict byte ceiling even under tiny budgets, stripped lone surrogates directly in `format_discussion_context()`, and extended `ANSI_ESCAPE` to strip 8-bit C1 CSI/OSC (`\x9b`/`\x9d`/`\x9c`) payloads.
+- **UI poll sequence guard & release audit self-scan (`studio.js`, `test_release.py`)**: Added monotonic `pollSeq` sequence guard in `studio.js` so stale idle poll responses never stop a newly started DAG poll; `test_release.py` now scans itself as well with assembled token patterns.
+- **Tests**: Added `test_v032.py` covering all 3 P1 and 6 P2 regression scenarios.
+
 ## v0.3.1 (2026-12-22)
 
 ### Fixed (Ledger Consistency, DAG Scheduler & Roundtable Hardening)

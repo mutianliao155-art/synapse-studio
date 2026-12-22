@@ -37,6 +37,18 @@ class DagDispatcher:
             old = self._parents.get(parent_id)
             if old is not None and any(t.is_alive() for t in old["workers"].values()):
                 raise ValueError("该计划仍有旧子任务线程未退出，请等待退出后再启动")
+            # Reclaim any orphaned running CLI/Mock subtasks left without a live worker thread
+            orphan_ids = []
+            for sub in self.station.relay.get_subtasks(parent_id):
+                if sub["state"] == "running" and sub["progress"] < 100:
+                    try:
+                        ad = self.station.dispatcher.resolve(sub["coordinator"])
+                    except Exception:
+                        ad = None
+                    if ad is None or isinstance(ad, (CLI, Mock)):
+                        orphan_ids.append(sub["id"])
+            if orphan_ids:
+                self.station.relay.reset_orphaned_subtasks(parent_id, orphan_ids, user_key=self.user_key)
             rec = {"cancel": threading.Event(), "paused": threading.Event(), "workers": {}}
             self._parents[parent_id] = rec
             self._schedule_ready_locked(parent_id)
@@ -125,26 +137,32 @@ class DagDispatcher:
                 pass
         self._notify()
 
+    def _pause_subtask_if_running_locked(self, sub_id: str, actor: str, dispatch_id: str, done: str, next_step: str) -> None:
+        if self.station.registry.closed:
+            return
+        try:
+            cur = self.station.relay.resume(resume_id=sub_id)
+            if cur.get("state") == "running" and cur.get("active_dispatch") == dispatch_id:
+                self.station.relay.change(
+                    sub_id, actor, "pause",
+                    progress=cur["progress"],
+                    done=done,
+                    next_step=next_step,
+                )
+        except Exception:
+            pass
+
     def _run_subtask(self, parent_id: str, sub_id: str, actor: str, dispatch_id: str, rec: dict) -> None:
         me = threading.current_thread()
         try:
             with self._lock:
                 if rec["cancel"].is_set() or rec["paused"].is_set() or self.station.registry.closed:
+                    self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, "父计划已暂停或中止，中断子任务", "恢复计划后继续")
                     return
                 try:
                     adapter = self.station.dispatcher.resolve(actor)
                 except Exception as exc:
-                    try:
-                        cur = self.station.relay.resume(resume_id=sub_id)
-                        if cur.get("state") == "running" and cur.get("active_dispatch") == dispatch_id:
-                            self.station.relay.change(
-                                sub_id, actor, "pause",
-                                progress=cur["progress"],
-                                done=f"子任务成员不可用：{exc}",
-                                next_step="启用成员或修改计划后再恢复",
-                            )
-                    except Exception:
-                        pass
+                    self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, f"子任务成员不可用：{exc}", "启用成员或修改计划后再恢复")
                     self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 成员不可用：{exc}", rec)
                     return
                 envelope = self.station.relay.resume(resume_id=sub_id).copy()
@@ -159,26 +177,19 @@ class DagDispatcher:
             except Exception as exc:
                 with self._lock:
                     if rec["cancel"].is_set() or self.station.registry.closed:
+                        self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, "父计划已中止，中断子任务", "如需执行请新建计划")
                         return
-                    try:
-                        cur = self.station.relay.resume(resume_id=sub_id)
-                        if cur.get("state") == "running" and cur.get("active_dispatch") == dispatch_id:
-                            self.station.relay.change(
-                                sub_id, actor, "pause",
-                                progress=cur["progress"],
-                                done=f"子任务派发异常：{exc}",
-                                next_step="核对执行器状态后再恢复计划",
-                            )
-                    except Exception:
-                        pass
+                    self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, f"子任务派发异常：{exc}", "核对执行器状态后再恢复计划")
                     self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 派发异常：{exc}", rec)
                 return
 
             with self._lock:
                 if rec["cancel"].is_set() or rec["paused"].is_set() or self.station.registry.closed:
+                    self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, "父计划已暂停或中止，中断子任务", "恢复计划后继续")
                     return
                 parent = self.station.relay.resume(resume_id=parent_id)
                 if parent.get("plan_status") != "approved":
+                    self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, "父计划非运行态，中断子任务", "恢复计划后继续")
                     return
                 cur = self.station.relay.resume(resume_id=sub_id)
                 if cur.get("state") != "running" or cur.get("active_dispatch") != dispatch_id:

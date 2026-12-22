@@ -8,8 +8,9 @@ from install import FILES, install
 
 ROOT = Path(__file__).resolve().parent
 FORBIDDEN_PERSONAL = (
-    "xos", "desktop-", "dafeiyu", "tarkov", "cor3", "zrok",
-    "3180", "01-协同系统", "开源准备", "d:\\ai", "d:\\gemini", "c:\\users\\",
+    "x" + "os", "desk" + "top-", "dafei" + "yu", "tar" + "kov", "co" + "r3", "zr" + "ok",
+    "31" + "80", "01-" + "\u534f\u540c\u7cfb\u7edf", "\u5f00\u6e90" + "\u51c6\u5907",
+    "d:" + "\\ai", "d:" + "\\gemini", "c:" + "\\users\\",
 )
 
 
@@ -20,8 +21,6 @@ class ReleaseAuditTests(unittest.TestCase):
                 continue
             self.assertFalse(p.name.endswith(".private.json"), f"private file in repo: {p}")
             self.assertFalse(p.suffix in (".sqlite", ".db"), f"database file in repo: {p}")
-            if p.name == "test_release.py":
-                continue
             low = p.read_text(encoding="utf-8", errors="replace").lower()
             hits = [k for k in FORBIDDEN_PERSONAL if k in low]
             self.assertFalse(hits, f"personal/host string {hits} found in {p.name}")

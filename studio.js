@@ -1,5 +1,5 @@
 const $=s=>document.querySelector(s), main=$('main'), modal=$('dialog'), token=location.hash.slice(1)
-let s={}, page=0, timer, pollTimer, openDetailId=null, showArchived=false, busy=false
+let s={}, page=0, timer, pollTimer, pollSeq=0, openDetailId=null, showArchived=false, busy=false
 const names=['工作概览','任务中心','Agent 管理','协作记录','工作站管理','备份与迁移']
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M5 3h14v18H5zM8 9h8M8 14h8','M16 21v-3a7 5 0 0 0-14 0v3M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4q7 4 0 7M18 14q5 1 4 7','M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v6l4 2','M2 4h20v13H2zM12 17v4M7 21h10','M4 10v11h16V10M2 4h20v6H2zM9 14h6']
 const states={pending:'待处理',authorized:'已授权',running:'执行中',paused:'已暂停',awaiting_user:'待确认',merged:'已完成',active:'可用',disabled:'停用',unavailable:'不可用'}
@@ -25,16 +25,18 @@ function syncPoll(){
  if(hasAsync&&!pollTimer){
   pollTimer=setInterval(async()=>{
    if(busy)return
+   const mySeq=++pollSeq
    try{
     const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({action:'view',version:s.version})})
-    if(!res.ok)return
+    if(!res.ok||mySeq!==pollSeq)return
     const r=await res.json()
+    if(mySeq!==pollSeq)return
     if(r.version>s.version){
      const keepId=modal.open&&!modal.querySelector('form')?openDetailId:null
      s=r
      render()
      if(keepId&&s.tasks?.some(t=>t.id===keepId))detail(keepId)
-    }else if(!(r.async_tasks||[]).some(id=>r.tasks?.some(t=>t.id===id&&t.state==='running'))&&!(r.dag_active||[]).length){
+    }else if(r.version===s.version&&!(r.async_tasks||[]).some(id=>r.tasks?.some(t=>t.id===id&&t.state==='running'))&&!(r.dag_active||[]).length){
      clearInterval(pollTimer);pollTimer=null
     }
    }catch(_){}
@@ -49,12 +51,14 @@ function form(title,action,body,label='保存',id=''){
 async function api(action,data={}){
  if(busy)return
  busy=true
+ pollSeq++
  try{
  const res=await fetch('/api',{method:'POST',headers:{'X-Session':token},body:JSON.stringify({...data,action,version:s.version})})
  if(!res.ok)throw Error('会话失效，请使用启动窗口中的地址重新打开')
  const r=await res.json()
  if(action==="scan" && r.report){showReport(r.report);return}
  if(action==='quit'&&!r.error){modal.close();document.body.innerHTML='<main><h1>协同工坊已退出</h1><p>可以关闭此标签页。</p></main>';return}
+ pollSeq++
  s=r
  if(r.warning)message(r.warning)
  if(r.error){render();if(action==='dispatch'&&s.tasks?.some(t=>t.id===data.id))detail(data.id);if(r.error.includes('刷新页面'))modal.close();throw Error(r.error)}
