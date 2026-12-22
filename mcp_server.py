@@ -16,7 +16,7 @@ from station import Station
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "0.4.1"
+SERVER_VERSION = "0.4.2"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",
@@ -339,7 +339,25 @@ def _rpc_result(req_id, result):
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
+def _has_surrogates(val) -> bool:
+    stack = [val]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in cur):
+                return True
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+    return False
+
+
 def handle_request(station_dir: Path, msg):
+    if _has_surrogates(msg):
+        return _rpc_error(None, -32600, "Invalid Request: lone Unicode surrogate not allowed")
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         return _rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
     method = msg.get("method")

@@ -190,8 +190,8 @@ function planOf(t){
  const psLabels={none:'无计划',draft:'草稿待批',converged:'讨论收敛待批',approved:'自动派工中',paused:'已暂停',completed:'全部完成',aborted:'已中止'}
  let h='<h3 class="space">拆单计划与子任务</h3><div class="row"><em>'+esc(psLabels[ps]||ps)+'</em>'+(t.plan_sha256?'<small>sha256:'+esc(t.plan_sha256.slice(0,12))+'</small>':'')+'</div>'
  h+=dagSvgOf(plan,children)
- if(plan&&plan.subtasks&&!children.length){
-  h+=plan.subtasks.map(st=>'<p><code>'+esc(st.key)+'</code> '+esc(st.title)+' <small>→ '+esc(st.assignee)+(st.depends_on?.length?' · 依赖 '+esc(st.depends_on.join(',')):'')+'</small></p>').join('')
+ if(plan&&Array.isArray(plan.subtasks)&&!children.length){
+  h+=plan.subtasks.map(st=>'<p><code>'+esc(st.key)+'</code> '+esc(st.title)+' <small>→ '+esc(st.assignee)+(Array.isArray(st.depends_on)&&st.depends_on.length?' · 依赖 '+esc(st.depends_on.join(',')):'')+'</small></p>').join('')
  }
  if(children.length)h+=tasks(children)
  let btns=''

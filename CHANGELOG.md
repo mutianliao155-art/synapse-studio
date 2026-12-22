@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.2 (2026-12-23)
+
+### Fixed (Lone-Surrogate Request Rejection & Non-Array `depends_on` Detail Guard)
+- **Reject JSON-RPC requests containing lone Unicode surrogates (`mcp_server.py`)**: `handle_request()` now scans the parsed JSON payload iteratively via `_has_surrogates()` and immediately returns `-32600` (`id: null`) instead of silently stripping surrogates in `id` and returning a success result, closing the P1-2 residual edge case.
+- **Guard `depends_on.join()` in task detail plan view (`studio.js`)**: `planOf()` now checks `Array.isArray(plan.subtasks)` and `Array.isArray(st.depends_on) && st.depends_on.length` before calling `.join(',')`, preventing `depends_on: "X"` (string) from throwing and breaking the task detail modal (closing P2-1).
+- **Tests**: Added `test_v042.py` covering lone-surrogate `id`/`params` rejection over real Stdio subprocess and `studio.js` `planOf()` array guard.
+
 ## v0.4.1 (2026-12-23)
 
 ### Fixed (MCP Online Concurrency, Stdio Resilience, Strict Schema Validation & SVG Dependency Guard)
