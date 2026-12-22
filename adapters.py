@@ -335,7 +335,8 @@ class Dispatcher:
         if not dispatch_id:
             return
         with self._live_lock:
-            if self._live_tasks.get(task_id) == ("prepared", dispatch_id):
+            cur = self._live_tasks.get(task_id)
+            if cur in (("preparing", dispatch_id), ("prepared", dispatch_id)):
                 self._live_tasks.pop(task_id, None)
 
     def is_task_live(self, task_id) -> bool:
@@ -372,7 +373,7 @@ class Dispatcher:
             if cur is not None and cur is not live_token:
                 raise ValueError("该任务正在执行中，请勿重复派发")
             if live_token is None:
-                auto_claim = ("prepared", dispatch_id)
+                auto_claim = ("preparing", dispatch_id)
                 self._live_tasks[task_id] = auto_claim
         try:
             member = self.relay.members.active(actor)
@@ -386,6 +387,10 @@ class Dispatcher:
             if auto_claim is not None:
                 self._release_prepared(task_id, dispatch_id)
             raise
+        if auto_claim is not None:
+            with self._live_lock:
+                if self._live_tasks.get(task_id) == auto_claim:
+                    self._live_tasks[task_id] = ("prepared", dispatch_id)
         envelope = task.copy()
         envelope["dispatch_id"] = dispatch_id
         return adapter, task, dispatch_id, envelope

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.6 (2026-12-22)
+
+### Fixed (Eliminate Preparation-Window Race on Bare `prepare_dispatch()`)
+- **Distinguish `preparing` vs `prepared` live claims (`adapters.py`)**: Bare `Dispatcher.prepare_dispatch()` now registers a non-prunable `("preparing", dispatch_id)` claim before calling `relay.change(..., "start")` and upgrades it to `("prepared", dispatch_id)` only after `start` commits (rolling back on any exception). Prevents concurrent `is_task_live()` / `acquire_live()` / `DagDispatcher.start_parent()` calls during the preparation window from prematurely pruning the claim and allowing dual execution.
+- **Tests**: Added `test_v036.py` testing concurrent `is_task_live()` and `DagDispatcher.start_parent()` paused directly inside the `prepare_dispatch()` preparation window before `relay.change(..., "start")` commits.
+
 ## v0.3.5 (2026-12-22)
 
 ### Fixed (Bare `prepare_dispatch()` Live Claim Binding)
