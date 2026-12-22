@@ -1,4 +1,4 @@
-# Synapse Studio · 协同工坊（v0.2.1）
+# Synapse Studio · 协同工坊（v0.3.0）
 
 **中文说明** | [English](README.en.md)
 
@@ -37,11 +37,16 @@
      python -B -E -S -X utf8 cli.py --station "工作站目录" list
      python -B -E -S -X utf8 cli.py --station "工作站目录" --brief resume "继续 关键词或任务ID"
      python -B -E -S -X utf8 cli.py --station "工作站目录" status <task_id>
+     python -B -E -S -X utf8 cli.py --station "工作站目录" discuss <task_id>
+     python -B -E -S -X utf8 cli.py --station "工作站目录" subtasks <parent_id>
      python -B -E -S -X utf8 cli.py --station "工作站目录" handoff <task_id> --from A --to B --reason "交接原因"
      python -B -E -S -X utf8 cli.py --station "工作站目录" recover <task_id> --to B --reason "离线恢复" --confirm
      ```
-   - `list`、`status`（支持唯一前缀）、`resume` 严格以只读模式打开账本（跳过 `lock.sqlite` 写锁），**即使 Studio 正开着工作站也能并发查询**，绝不修改任务状态或自动建单。
+   - `list`、`status`（支持唯一前缀）、`resume`、`discuss`、`subtasks` 严格以只读模式打开账本（跳过 `lock.sqlite` 写锁，并启用 SQLite WAL 与 `busy_timeout=5000`），**即使 Studio 正开着工作站或执行子任务 DAG 也能并发查询**，绝不修改任务状态或自动建单。
    - 写命令（`handoff`、`recover`）需要独占写锁，请先退出 Studio 后执行。
+6. **圆桌讨论与受控 DAG 自动派工（`roundtable.py`、`scheduler.py`）**
+   - 支持多 Agent 围绕父任务进行结构化多轮圆桌讨论（`propose` / `critique` / `revise` / `approve`），采用每轮随机 nonce 不可信数据隔离防提示词注入，支持全员收敛判定、最大轮次上限与中途取消。
+   - 支持 DAG 拆单计划校验（无环拓扑、无自依赖、深度/子任务数量上限、成员激活状态校验）与 `plan_sha256` 防篡改（TOCTOU）人工一次批准；批准后由 `DagDispatcher` 按依赖关系以受控并发上限（默认 `max_concurrent=2`）自动派发与自动验收子任务，遇异常自动熔断暂停计划，支持随时暂停/中止并强杀运行中的 CLI 子进程，父任务在全部子任务验收后自动进入 `awaiting_user` 等待最终人工确认。
 
 ## 开发与验收
 

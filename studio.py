@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from adapters import CLI
+from scheduler import DagDispatcher
 from station import Station, Agent, PROFILES, write_json, read
 
 HERE = Path(__file__).resolve().parent
@@ -40,13 +41,21 @@ class Studio:
         self.recent = list(self.ids)
         self.key = object()
         self.s = self.tmp = None
+        self.dag = None
         self.version = 0
         self.quit = False
         self._lock = threading.RLock()
         self._async_dispatches = {}
         self._live_workers = {}
 
+    def _bump_version(self):
+        with self._lock:
+            self.version += 1
+
     def close(self):
+        if self.dag is not None:
+            self.dag.close()
+            self.dag = None
         workers = list(self._live_workers.values())
         for w in workers:
             w["cancel"].set()
@@ -121,7 +130,8 @@ class Studio:
             station.close()
             raise
         self.close()
-        self.s,self.tmp = station,tmp
+        self.s, self.tmp = station, tmp
+        self.dag = DagDispatcher(station, self.key, lock=self._lock, on_change=self._bump_version)
 
     def state(self):
         with self._lock:
@@ -137,7 +147,8 @@ class Studio:
                             exiting_tasks=sorted(
                                 tid for tid, w in self._live_workers.items()
                                 if w["thread"].is_alive() and tid not in self._async_dispatches
-                            ))
+                            ),
+                            dag_active=(self.dag.active_parents() if self.dag else []))
             return data
 
     def _clear_async(self, task_id, dispatch_id):
@@ -293,6 +304,35 @@ class Studio:
                             require_evidence=bool(d.get("require_evidence", False)),
                         )
                         result["evidence_check"] = check
+                    elif action == "discuss":
+                        entry = d.get("entry") or {
+                            "round": d.get("round", len(task.get("discussion", [])) + 1),
+                            "actor": d.get("actor", actor),
+                            "stance": d.get("stance", "propose"),
+                            "content": d.get("content", ""),
+                            "proposed_plan": d.get("proposed_plan"),
+                        }
+                        r.append_discussion(i, entry)
+                    elif action == "set_plan":
+                        r.set_plan(i, d["plan"])
+                    elif action == "approve_plan":
+                        _, subs = r.approve_plan(
+                            i, user_key=self.key, expected_sha256=d.get("expected_sha256")
+                        )
+                        if self.dag is not None:
+                            self.dag.start_parent(i)
+                        result["subtasks"] = subs
+                    elif action == "pause_plan":
+                        reason = d.get("reason", "人工暂停计划")
+                        if self.dag is not None:
+                            self.dag.pause_parent(i, reason=reason)
+                        else:
+                            r.pause_plan(i, reason=reason)
+                    elif action == "abort_plan":
+                        if self.dag is not None:
+                            self.dag.abort_parent(i)
+                        else:
+                            r.abort_plan(i, user_key=self.key)
                     elif action in ("authorize","review","pause","deliver","handoff","recover","archive","unarchive"):
                         r.change(i,actor,action,user_key=self.key,**{k:d[k] for k in
                                  ("reason","target","progress","done","next_step") if k in d})

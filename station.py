@@ -149,6 +149,7 @@ class Station:
                 verify(src, self.registry.identity)
             if inspect_only:
                 self.reader = sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, check_same_thread=False)
+                self.reader.execute("PRAGMA busy_timeout=5000;")
                 return
             self.relay = Relay(self.registry, user_key, db)
             cli_runner = None
@@ -174,13 +175,27 @@ class Station:
         db = self.relay.db
         with db:
             db.execute("BEGIN IMMEDIATE")
-            for i, raw in db.execute("SELECT id,body FROM relay_tasks").fetchall():
-                t = json.loads(raw)
-                if t["state"] in ("authorized","running"):
+            rows = db.execute("SELECT id,body FROM relay_tasks").fetchall()
+            tasks = {i: json.loads(raw) for i, raw in rows}
+            parents_to_pause = set()
+            for i, t in tasks.items():
+                if t["state"] in ("authorized", "running"):
                     t["state"] = "paused"
                     t["active_dispatch"] = None
                     t["next_step"] = "重启后核对执行情况，再授权。" + t["next_step"]
+                    if t.get("parent_id"):
+                        parents_to_pause.add(t["parent_id"])
+                    if t.get("plan_status") == "approved":
+                        t["plan_status"] = "paused"
                     db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), i))
+            for pid in parents_to_pause:
+                p = tasks.get(pid)
+                if p and p.get("plan_status") == "approved":
+                    p["plan_status"] = "paused"
+                    if p["state"] == "running":
+                        p["state"] = "paused"
+                    p["next_step"] = "重启后子任务已暂停，请核对后再恢复计划。" + p.get("next_step", "")
+                    db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(p), pid))
 
     def merge(self, task_id, actor, *, user_key, override_reason="", require_evidence=False):
         if self.registry.closed or self.relay is None:

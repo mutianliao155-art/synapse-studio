@@ -1,4 +1,4 @@
-# Synapse Studio (v0.2.1)
+# Synapse Studio (v0.3.0)
 
 [中文说明](README.md) | **English**
 
@@ -41,11 +41,16 @@ A lightweight, local-first, zero-dependency multi-Agent task ledger and controll
      python -B -E -S -X utf8 cli.py --station "station-dir" list
      python -B -E -S -X utf8 cli.py --station "station-dir" --brief resume "keyword or task ID"
      python -B -E -S -X utf8 cli.py --station "station-dir" status <task_id>
+     python -B -E -S -X utf8 cli.py --station "station-dir" discuss <task_id>
+     python -B -E -S -X utf8 cli.py --station "station-dir" subtasks <parent_id>
      python -B -E -S -X utf8 cli.py --station "station-dir" handoff <task_id> --from A --to B --reason "handoff reason"
      python -B -E -S -X utf8 cli.py --station "station-dir" recover <task_id> --to B --reason "offline recovery" --confirm
      ```
-   - `list`, `status` (supports unique ID prefix), and `resume` open the ledger strictly read-only without acquiring `lock.sqlite`, so they **work concurrently even while Studio is open**.
+   - `list`, `status` (supports unique ID prefix), `resume`, `discuss`, and `subtasks` open the ledger strictly read-only without acquiring `lock.sqlite` (backed by SQLite WAL and `busy_timeout=5000`), so they **work concurrently even while Studio or a subtask DAG is running**.
    - Mutating commands (`handoff`, `recover`) require the exclusive write lock; close Studio before running them.
+6. **Multi-Agent Roundtable & Controlled DAG Auto-Dispatch (`roundtable.py`, `scheduler.py`)**
+   - Supports structured multi-round discussions (`propose`, `critique`, `revise`, `approve`) with per-call random-nonce untrusted-data framing against prompt injection, unanimous convergence checks, round caps, and mid-run cancellation.
+   - Validates subtask DAG plans (cycle/self-dependency detection, depth/subtask caps, active assignee checks) and enforces single-click human approval with `plan_sha256` TOCTOU protection; once approved, `DagDispatcher` dispatches ready subtasks with bounded concurrency (default `max_concurrent=2`), auto-verifies and merges completed subtasks, trips a circuit breaker (`paused`) on any failure, terminates running subprocesses on `abort_plan`, and advances the parent task to `awaiting_user` once all subtasks merge.
 
 ## Testing & Verification
 

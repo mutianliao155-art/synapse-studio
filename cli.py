@@ -15,6 +15,18 @@ def _load_tasks(reader):
     return [json.loads(row[0]) for row in reader.execute("SELECT body FROM relay_tasks ORDER BY rowid DESC")]
 
 
+def _resolve_by_id(tasks, task_id):
+    raw = task_id.strip().lower()
+    hits = [t for t in tasks if t["id"].lower() == raw]
+    if not hits and raw:
+        hits = [t for t in tasks if t["id"].lower().startswith(raw)]
+    if len(hits) == 0:
+        raise KeyError(task_id)
+    if len(hits) > 1:
+        raise ValueError(f"ambiguous task id prefix: {task_id}")
+    return hits[0]
+
+
 def _match_tasks(tasks, query, project=None):
     pool = [t for t in tasks if project is None or t["project"] == project]
     raw = query.strip()
@@ -66,6 +78,12 @@ def run_cli(argv=None, env=None):
     p_status = sub.add_parser("status", help="Inspect one task by ID (read-only)")
     p_status.add_argument("task_id")
 
+    p_discuss = sub.add_parser("discuss", help="Inspect roundtable discussion log for a task (read-only)")
+    p_discuss.add_argument("task_id")
+
+    p_subtasks = sub.add_parser("subtasks", help="Inspect planned and materialized subtasks of a parent task (read-only)")
+    p_subtasks.add_argument("parent_id")
+
     p_resume = sub.add_parser("resume", help="Resolve one task from a phrase or ID without mutating (read-only)")
     p_resume.add_argument("query")
     p_resume.add_argument("--project", default=None)
@@ -87,7 +105,7 @@ def run_cli(argv=None, env=None):
         raise ValueError("station directory required (--station or SYNAPSE_STATION_DIR)")
     root = Path(args.station)
 
-    if args.cmd in ("list", "status", "resume"):
+    if args.cmd in ("list", "status", "resume", "discuss", "subtasks"):
         with Station(root, object(), inspect_only=True) as st:
             tasks = _load_tasks(st.reader)
             if args.cmd == "list":
@@ -104,21 +122,48 @@ def run_cli(argv=None, env=None):
                     tasks=[{k: t[k] for k in ("id", "project", "title", "coordinator", "state", "progress", "next_step")} for t in tasks],
                 )
             if args.cmd == "status":
-                raw = args.task_id.strip().lower()
-                hits = [t for t in tasks if t["id"].lower() == raw]
-                if not hits and raw:
-                    hits = [t for t in tasks if t["id"].lower().startswith(raw)]
-                if len(hits) == 0:
-                    raise KeyError(args.task_id)
-                if len(hits) > 1:
-                    raise ValueError(f"ambiguous task id prefix: {args.task_id}")
-                hit = hits[0]
+                hit = _resolve_by_id(tasks, args.task_id)
                 ev_check = revalidate_evidence(hit, allowed_roots=[st.root])
                 return dict(
                     station_id=st.registry.identity,
                     task=hit,
                     evidence_check=ev_check,
                     brief=_brief(hit, ev_check),
+                )
+            if args.cmd == "discuss":
+                hit = _resolve_by_id(tasks, args.task_id)
+                disc = hit.get("discussion") or []
+                lines = [f"[{hit['id'][:8]}] {hit['title']} | 讨论 {len(disc)} 条 | 计划状态: {hit.get('plan_status', 'none')}"]
+                for d in disc:
+                    lines.append(f"  R{d.get('round', '?')} {d.get('actor', '')} ({d.get('stance', '')}): {d.get('content', '')}")
+                return dict(
+                    station_id=st.registry.identity,
+                    task_id=hit["id"],
+                    title=hit["title"],
+                    plan_status=hit.get("plan_status", "none"),
+                    discussion=disc,
+                    brief="\n".join(lines),
+                )
+            if args.cmd == "subtasks":
+                parent = _resolve_by_id(tasks, args.parent_id)
+                children = [t for t in reversed(tasks) if t.get("parent_id") == parent["id"]]
+                lines = [
+                    f"[{parent['id'][:8]}] {parent['title']} | 计划状态: {parent.get('plan_status', 'none')} | 子任务 {len(children)} 项"
+                ]
+                for c in children:
+                    lines.append("  " + _brief(c))
+                return dict(
+                    station_id=st.registry.identity,
+                    parent_id=parent["id"],
+                    parent_title=parent["title"],
+                    plan_status=parent.get("plan_status", "none"),
+                    plan_sha256=parent.get("plan_sha256"),
+                    count=len(children),
+                    subtasks=[{
+                        k: c.get(k)
+                        for k in ("id", "plan_key", "title", "coordinator", "state", "progress", "depends_on", "next_step")
+                    } for c in children],
+                    brief="\n".join(lines),
                 )
             hits = _match_tasks(tasks, args.query, project=args.project)
             if len(hits) == 1:

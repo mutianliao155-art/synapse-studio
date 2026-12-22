@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0 (2026-12-22)
+
+### Added
+- **Multi-Agent Roundtable (`roundtable.py`)**: Structured multi-round discussion (`propose` / `critique` / `revise` / `approve`) with per-call random-nonce `<peer_output_...>` prompt-injection framing, size caps, unanimous post-latest-revision convergence, `MAX_ROUNDS_CAP`, and `cancel_event` interruption.
+- **DAG Plan Validation & Ledger Support (`relay.py`, `station.py`)**: Backward-compatible JSON-body fields (`discussion`, `plan`, `plan_status`, `plan_sha256`, `parent_id`, `plan_key`, `depends_on`), Kahn topological validation (blocking cycles, self-dependencies, unknown deps, duplicate keys, inactive assignees, depth/count caps), `BEGIN IMMEDIATE` plan approval with `expected_sha256` TOCTOU guard and idempotency, SQLite WAL + `busy_timeout=5000`, and crash recovery (`Station._reset_execution`) pausing both orphaned running subtasks and their approved parent plan.
+- **Bounded Concurrent DAG Auto-Dispatch (`scheduler.py`)**: `DagDispatcher` schedules ready subtasks up to `max_concurrent=2` outside the studio lock, auto-merges verified subtasks, transitions the parent to `awaiting_user` once all subtasks complete, trips a circuit breaker (`pause_plan`) on any failure or evidence mismatch, and actively kills running CLI subprocesses on `abort_plan`.
+- **Studio API, UI & CLI (`studio.py`, `studio.js`, `cli.py`, `install.py`)**: Added `discuss`, `set_plan`, `approve_plan`, `pause_plan`, `abort_plan` actions; live UI polling for `dag_active` parents;「讨论记录」and「拆单计划与子任务」panels in task details; read-only `cli.py discuss <task_id>` and `cli.py subtasks <parent_id>` commands; and updated `install.py` to bundle `roundtable.py` and `scheduler.py`.
+- **Tests**: Added `test_v030.py` covering roundtable convergence & prompt-injection framing, DAG validation guardrails, TOCTOU & idempotent `approve_plan`, diamond DAG bounded auto-dispatch, circuit breaker, `abort_plan` subprocess termination, startup crash recovery, Studio API/CLI concurrency, and UI/installer hooks.
+
 ## v0.2.1 (2026-12-22)
 
 ### Added

@@ -21,7 +21,7 @@ function show(title,html){
  modal.scrollTop=0
 }
 function syncPoll(){
- const hasAsync=Boolean(s.root&&(s.async_tasks||[]).some(id=>s.tasks?.some(t=>t.id===id&&t.state==='running')))
+ const hasAsync=Boolean(s.root&&((s.async_tasks||[]).some(id=>s.tasks?.some(t=>t.id===id&&t.state==='running'))||(s.dag_active||[]).length>0))
  if(hasAsync&&!pollTimer){
   pollTimer=setInterval(async()=>{
    if(busy)return
@@ -34,7 +34,7 @@ function syncPoll(){
      s=r
      render()
      if(keepId&&s.tasks?.some(t=>t.id===keepId))detail(keepId)
-    }else if(!(r.async_tasks||[]).some(id=>r.tasks?.some(t=>t.id===id&&t.state==='running'))){
+    }else if(!(r.async_tasks||[]).some(id=>r.tasks?.some(t=>t.id===id&&t.state==='running'))&&!(r.dag_active||[]).length){
      clearInterval(pollTimer);pollTimer=null
     }
    }catch(_){}
@@ -112,6 +112,28 @@ function evidenceOf(t){
  }
  return h
 }
+function discussionOf(t){
+ const list=t.discussion||[]
+ if(!list.length)return ''
+ const stanceLabels={propose:'提议',critique:'评审',revise:'修订',approve:'同意'}
+ return '<h3 class="space">讨论记录</h3>'+list.map(d=>'<p><em>R'+esc(d.round)+' · '+esc(stanceLabels[d.stance]||d.stance)+'</em> <b>'+esc(d.actor)+'</b>：'+esc(d.content)+'</p>').join('')
+}
+function planOf(t){
+ const ps=t.plan_status||'none', plan=t.plan, children=(s.tasks||[]).filter(x=>x.parent_id===t.id)
+ if(ps==='none'&&!plan&&!children.length)return ''
+ const psLabels={none:'无计划',draft:'草稿待批',converged:'讨论收敛待批',approved:'自动派工中',paused:'已暂停',completed:'全部完成',aborted:'已中止'}
+ let h='<h3 class="space">拆单计划与子任务</h3><div class="row"><em>'+esc(psLabels[ps]||ps)+'</em>'+(t.plan_sha256?'<small>sha256:'+esc(t.plan_sha256.slice(0,12))+'</small>':'')+'</div>'
+ if(plan&&plan.subtasks&&!children.length){
+  h+=plan.subtasks.map(st=>'<p><code>'+esc(st.key)+'</code> '+esc(st.title)+' <small>→ '+esc(st.assignee)+(st.depends_on?.length?' · 依赖 '+esc(st.depends_on.join(',')):'')+'</small></p>').join('')
+ }
+ if(children.length)h+=tasks(children)
+ let btns=''
+ if(['draft','converged','paused'].includes(ps)&&plan)btns+=primary('批准计划并自动派工','approve_plan',t.id)
+ if(ps==='approved')btns+=btn('暂停计划','pause_plan',t.id)+btn('中止计划','abort_plan',t.id)
+ else if(ps==='paused')btns+=btn('中止计划','abort_plan',t.id)
+ if(btns)h+='<div class="row space">'+btns+'</div>'
+ return h
+}
 function detail(id,receipt){
  const t=s.tasks.find(t=>t.id===id),st=t.state,valid=active().includes(t.coordinator),isAsync=st==='running'&&(s.async_tasks||[]).includes(id)
  let body='<small>'+esc(t.project+' / '+t.coordinator+' / '+t.id)+'</small><div class="row">'+tag(st)+'<b>'+t.progress+'%</b></div><p>'+esc(t.done)+'</p><p>'+esc(t.next_step)+'</p>'
@@ -128,7 +150,7 @@ function detail(id,receipt){
  }
  if(st==='merged')body+=btn(t.archived?'取消归档':'归档任务',t.archived?'unarchive':'archive',id)
  if(st!=='merged'&&(!valid||['pending','paused','authorized'].includes(st)))body+=btn(valid?'交接协调者':'恢复任务',valid?'handoff':'recover',id)
- show(t.title,body+'</div>'+evidenceOf(t)+'<h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
+ show(t.title,body+'</div>'+evidenceOf(t)+discussionOf(t)+planOf(t)+'<h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
  openDetailId=id
 }
 document.addEventListener('input',e=>{
@@ -173,6 +195,15 @@ document.addEventListener('click',e=>{
  return form('严格核验完成','merge',hint+'<input type="hidden" name="require_evidence" value="1">'+field('人工豁免理由'+(hasEv?'（可选）':'（必填）'),'override_reason','',hasEv?'':'required'),'确认完成',v)
  }
  if(op==='pause'||op==='deliver'){const isAsync=op==='pause'&&(s.async_tasks||[]).includes(v);return form(b.textContent,op,(isAsync?'<p>暂停将放弃后台 CLI 的本次回执，外部进程可能继续运行至超时。</p>':'')+field('已完成工作','done')+(op==='pause'?field('当前进度（0–99）','progress',s.tasks.find(t=>t.id===v).progress,'type="number" min="0" max="99" required')+field('下一步','next_step'):''),'确认',v)}
+ if(op==='approve_plan'){
+ const t=s.tasks.find(x=>x.id===v)
+ if(!confirm('确认批准此拆单计划并按依赖自动派工？'))return
+ return api('approve_plan',{id:v,expected_sha256:t?.plan_sha256||undefined})
+ }
+ if(op==='pause_plan'||op==='abort_plan'){
+ if(op==='abort_plan'&&!confirm('确认中止此拆单计划？运行中的子任务将被终止。'))return
+ return api(op,{id:v})
+ }
  const prompts={review:'确认沿用已有成果并提交人工复核？不会重新派发。',remove:'确认移除此成员？该名称将保留为退役身份。',authorize:'确认授权当前协调者处理此任务？',dispatch:'确认派发？文件适配器将写入本地交付目录。',merge:'确认验收完成？仅更新本地账本，不执行 Git 合并。',quit:'确认关闭独立工坊服务？'}
  if(prompts[op]&&!confirm(prompts[op]))return
  api(op,op==='remove'?{name:v}:{id:v})
