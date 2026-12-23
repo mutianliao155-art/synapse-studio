@@ -1,0 +1,393 @@
+"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.0).
+
+All git invocations use `subprocess.run(..., shell=False)` with explicit argv lists.
+Worktree paths are strictly pinned inside `<repo_root>/.synapse-worktrees/` (or an explicit
+validated `worktree_root`) to prevent traversal or accidental deletion outside the root.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+DEFAULT_WORKTREE_DIRNAME = ".synapse-worktrees"
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+class WorktreeError(RuntimeError):
+    """Raised when a git worktree operation fails validation or execution."""
+
+
+def _validate_token(value: str, label: str) -> str:
+    tok = str(value or "").strip()
+    if not tok or not _SAFE_ID_RE.match(tok) or ".." in tok:
+        raise WorktreeError(f"invalid {label}: {value!r}")
+    return tok
+
+
+def _run_git(
+    args: list[str],
+    cwd: Path,
+    *,
+    timeout: int = 30,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("LC_ALL", "C")
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+        shell=False,
+        creationflags=_CREATE_NO_WINDOW,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"git exit {proc.returncode}").strip()
+        raise WorktreeError(f"git {' '.join(args)} failed: {detail}")
+    return proc
+
+
+def _resolve_repo_root(repo_dir: str | Path) -> Path:
+    candidate = Path(repo_dir).resolve()
+    if not candidate.is_dir():
+        raise WorktreeError(f"repository directory not found: {candidate}")
+    proc = _run_git(["rev-parse", "--show-toplevel"], candidate)
+    if proc.returncode != 0:
+        raise WorktreeError(f"not a git repository: {candidate}")
+    return Path(proc.stdout.strip()).resolve()
+
+
+def _resolve_worktree_root(repo_root: Path, worktree_root: str | Path | None = None) -> Path:
+    if worktree_root is None:
+        return (repo_root / DEFAULT_WORKTREE_DIRNAME).resolve()
+    raw = Path(worktree_root)
+    if raw.is_symlink():
+        raise WorktreeError(f"worktree_root must not be a symlink: {raw}")
+    root = raw.resolve()
+    if root == root.parent:
+        raise WorktreeError(f"worktree_root must not be a filesystem root: {root}")
+    return root
+
+
+def _ensure_within_root(target: Path, root: Path, label: str = "worktree path") -> Path:
+    resolved_target = target.resolve()
+    resolved_root = root.resolve()
+    try:
+        resolved_target.relative_to(resolved_root)
+    except ValueError as exc:
+        raise WorktreeError(f"{label} escapes managed root: {resolved_target} not under {resolved_root}") from exc
+    if resolved_target == resolved_root:
+        raise WorktreeError(f"{label} must be a subdirectory under {resolved_root}")
+    return resolved_target
+
+
+def is_git_repo(repo_dir: str | Path) -> bool:
+    try:
+        _resolve_repo_root(repo_dir)
+        return True
+    except WorktreeError:
+        return False
+
+
+def branch_name_for(parent_id: str, subtask_id: str) -> str:
+    pid = _validate_token(parent_id, "task_id")
+    sid = _validate_token(subtask_id, "subtask_id")
+    return f"synapse/{pid}/{sid}"
+
+
+def worktree_dir_for(repo_root: Path, parent_id: str, subtask_id: str, *, worktree_root: str | Path | None = None) -> Path:
+    pid = _validate_token(parent_id, "task_id")
+    sid = _validate_token(subtask_id, "subtask_id")
+    root = _resolve_worktree_root(repo_root, worktree_root)
+    return _ensure_within_root(root / f"{pid}__{sid}", root)
+
+
+def list_worktrees(repo_dir: str | Path, *, managed_only: bool = False) -> list[dict[str, Any]]:
+    repo_root = _resolve_repo_root(repo_dir)
+    proc = _run_git(["worktree", "list", "--porcelain"], repo_root, check=True)
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, Any] = {}
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur:
+                entries.append(cur)
+                cur = {}
+            continue
+        if line.startswith("worktree "):
+            cur["path"] = str(Path(line[len("worktree "):]).resolve())
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):].strip()
+        elif line.startswith("branch "):
+            ref = line[len("branch "):].strip()
+            cur["branch_ref"] = ref
+            cur["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        elif line == "detached":
+            cur["detached"] = True
+        elif line == "bare":
+            cur["bare"] = True
+    if cur:
+        entries.append(cur)
+
+    for item in entries:
+        br = str(item.get("branch") or "")
+        item["managed"] = br.startswith("synapse/")
+    if managed_only:
+        return [it for it in entries if it.get("managed")]
+    return entries
+
+
+def _is_dirty(path: Path) -> tuple[bool, list[str]]:
+    proc = _run_git(["status", "--porcelain"], path, check=True)
+    ignored_prefix = f"?? {DEFAULT_WORKTREE_DIRNAME}"
+    lines = [
+        ln for ln in proc.stdout.splitlines()
+        if ln.strip() and not ln.startswith(ignored_prefix)
+    ]
+    return bool(lines), lines
+
+
+def _ensure_local_git_exclude(repo_root: Path) -> None:
+    """Add /.synapse-worktrees/ to .git/info/exclude without touching tracked .gitignore."""
+    proc = _run_git(["rev-parse", "--git-path", "info/exclude"], repo_root)
+    if proc.returncode != 0:
+        return
+    excl_raw = proc.stdout.strip()
+    excl_path = Path(excl_raw)
+    if not excl_path.is_absolute():
+        excl_path = repo_root / excl_path
+    excl_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = f"/{DEFAULT_WORKTREE_DIRNAME}/"
+    existing = excl_path.read_text(encoding="utf-8", errors="replace") if excl_path.is_file() else ""
+    if entry not in existing.splitlines():
+        prefix = "\n" if existing and not existing.endswith("\n") else ""
+        excl_path.write_text(f"{existing}{prefix}{entry}\n", encoding="utf-8")
+
+
+def _branch_exists(repo_root: Path, branch: str) -> bool:
+    proc = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], repo_root)
+    return proc.returncode == 0
+
+
+def _current_branch(path: Path) -> str:
+    proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], path, check=True)
+    return proc.stdout.strip()
+
+
+def _head_commit(path: Path) -> str:
+    proc = _run_git(["rev-parse", "HEAD"], path, check=True)
+    return proc.stdout.strip()
+
+
+def worktree_status(worktree_path: str | Path, *, base_ref: str | None = None) -> dict[str, Any]:
+    wt = Path(worktree_path).resolve()
+    if not wt.is_dir():
+        raise WorktreeError(f"worktree directory not found: {wt}")
+    dirty, changed = _is_dirty(wt)
+    info: dict[str, Any] = {
+        "path": str(wt),
+        "branch": _current_branch(wt),
+        "head": _head_commit(wt),
+        "dirty": dirty,
+        "changed_files": changed,
+    }
+    if base_ref:
+        ref_tok = str(base_ref).strip()
+        if not ref_tok or ref_tok.startswith("-") or ".." in ref_tok or any(ch.isspace() for ch in ref_tok):
+            raise WorktreeError(f"invalid base_ref: {base_ref!r}")
+        cnt = _run_git(["rev-list", "--count", f"{ref_tok}..HEAD"], wt)
+        if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
+            info["ahead_commits"] = int(cnt.stdout.strip())
+    return info
+
+
+def create_subtask_worktree(
+    repo_dir: str | Path,
+    parent_id: str,
+    subtask_id: str,
+    *,
+    base_ref: str = "HEAD",
+    worktree_root: str | Path | None = None,
+) -> dict[str, Any]:
+    repo_root = _resolve_repo_root(repo_dir)
+    branch = branch_name_for(parent_id, subtask_id)
+    wt_root = _resolve_worktree_root(repo_root, worktree_root)
+    wt_path = worktree_dir_for(repo_root, parent_id, subtask_id, worktree_root=wt_root)
+    base_token = str(base_ref or "HEAD").strip()
+    if not base_token or base_token.startswith("-") or any(ch.isspace() for ch in base_token):
+        raise WorktreeError(f"invalid base_ref: {base_ref!r}")
+
+    existing = {str(Path(it["path"]).resolve()): it for it in list_worktrees(repo_root)}
+    wt_key = str(wt_path)
+    if wt_key in existing:
+        if existing[wt_key].get("branch") != branch:
+            raise WorktreeError(
+                f"worktree path {wt_path} already bound to branch {existing[wt_key].get('branch')!r}, expected {branch!r}"
+            )
+        return {
+            "status": "existing",
+            "repo_root": str(repo_root),
+            "worktree_path": wt_key,
+            "branch": branch,
+            "head": existing[wt_key].get("head", ""),
+        }
+
+    if wt_path.exists():
+        raise WorktreeError(f"worktree path already exists and is not registered: {wt_path}")
+
+    wt_root.mkdir(parents=True, exist_ok=True)
+    if wt_root == (repo_root / DEFAULT_WORKTREE_DIRNAME).resolve():
+        _ensure_local_git_exclude(repo_root)
+    if _branch_exists(repo_root, branch):
+        _run_git(["worktree", "add", str(wt_path), branch], repo_root, check=True)
+    else:
+        _run_git(["worktree", "add", "-b", branch, str(wt_path), base_token], repo_root, check=True)
+
+    return {
+        "status": "created",
+        "repo_root": str(repo_root),
+        "worktree_path": wt_key,
+        "branch": branch,
+        "base_ref": base_token,
+        "head": _head_commit(wt_path),
+    }
+
+
+def _conflicted_files(repo_root: Path) -> list[str]:
+    proc = _run_git(["diff", "--name-only", "--diff-filter=U"], repo_root)
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def integrate_subtask_worktree(
+    repo_dir: str | Path,
+    parent_id: str,
+    subtask_id: str,
+    *,
+    target_branch: str | None = None,
+    worktree_root: str | Path | None = None,
+    commit_message: str | None = None,
+    cleanup: bool = False,
+) -> dict[str, Any]:
+    """Safely merge a subtask branch into `target_branch` using `git merge --no-ff`.
+
+    On merge conflict, immediately executes `git merge --abort` so the base repository
+    stays completely clean, preserves the subtask worktree for inspection, and returns
+    `status: "conflict"` with the exact conflicted file list.
+    """
+    repo_root = _resolve_repo_root(repo_dir)
+    branch = branch_name_for(parent_id, subtask_id)
+    wt_root = _resolve_worktree_root(repo_root, worktree_root)
+    wt_path = worktree_dir_for(repo_root, parent_id, subtask_id, worktree_root=wt_root)
+
+    if not _branch_exists(repo_root, branch):
+        raise WorktreeError(f"subtask branch does not exist: {branch}")
+
+    dirty_base, dirty_lines = _is_dirty(repo_root)
+    if dirty_base:
+        raise WorktreeError(
+            f"base repository working tree is dirty ({len(dirty_lines)} entry/entries); aborting merge"
+        )
+
+    cur_branch = _current_branch(repo_root)
+    if cur_branch == "HEAD" and not target_branch:
+        raise WorktreeError("base repository is in detached HEAD state; specify --target branch")
+    dest_branch = str(target_branch or cur_branch).strip()
+    if dest_branch.startswith("-") or any(ch.isspace() for ch in dest_branch):
+        raise WorktreeError(f"invalid target_branch: {target_branch!r}")
+    if dest_branch == branch:
+        raise WorktreeError("cannot merge a subtask branch into itself")
+
+    if dest_branch != cur_branch:
+        _run_git(["checkout", dest_branch], repo_root, check=True)
+
+    msg = str(commit_message or f"synapse: merge {branch} into {dest_branch}").strip()
+    before_head = _head_commit(repo_root)
+    merge_proc = _run_git(["merge", "--no-ff", "--no-edit", "-m", msg, branch], repo_root)
+
+    if merge_proc.returncode != 0:
+        conflicts = _conflicted_files(repo_root)
+        abort_proc = _run_git(["merge", "--abort"], repo_root)
+        aborted = abort_proc.returncode == 0
+        after_dirty, _ = _is_dirty(repo_root)
+        return {
+            "status": "conflict",
+            "aborted": aborted,
+            "base_clean": not after_dirty,
+            "base_head": _head_commit(repo_root),
+            "expected_base_head": before_head,
+            "branch": branch,
+            "target_branch": dest_branch,
+            "worktree_path": str(wt_path) if wt_path.exists() else "",
+            "conflicted_files": conflicts,
+            "detail": (merge_proc.stderr or merge_proc.stdout or "merge conflict").strip(),
+        }
+
+    merge_commit = _head_commit(repo_root)
+    cleaned_up = False
+    if cleanup and wt_path.exists():
+        remove_subtask_worktree(
+            repo_root,
+            parent_id,
+            subtask_id,
+            worktree_root=wt_root,
+            delete_branch=True,
+        )
+        cleaned_up = True
+
+    return {
+        "status": "merged",
+        "merge_commit": merge_commit,
+        "branch": branch,
+        "target_branch": dest_branch,
+        "worktree_path": "" if cleaned_up else (str(wt_path) if wt_path.exists() else ""),
+        "cleaned_up": cleaned_up,
+    }
+
+
+def remove_subtask_worktree(
+    repo_dir: str | Path,
+    parent_id: str,
+    subtask_id: str,
+    *,
+    worktree_root: str | Path | None = None,
+    delete_branch: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    repo_root = _resolve_repo_root(repo_dir)
+    branch = branch_name_for(parent_id, subtask_id)
+    wt_root = _resolve_worktree_root(repo_root, worktree_root)
+    wt_path = worktree_dir_for(repo_root, parent_id, subtask_id, worktree_root=wt_root)
+
+    removed_wt = False
+    if wt_path.exists():
+        args = ["worktree", "remove"]
+        if force:
+            args.append("--force")
+        args.append(str(wt_path))
+        _run_git(args, repo_root, check=True)
+        removed_wt = True
+    else:
+        _run_git(["worktree", "prune"], repo_root)
+
+    deleted_branch = False
+    if delete_branch and _branch_exists(repo_root, branch):
+        flag = "-D" if force else "-d"
+        _run_git(["branch", flag, branch], repo_root, check=True)
+        deleted_branch = True
+
+    return {
+        "status": "removed",
+        "worktree_path": str(wt_path),
+        "branch": branch,
+        "removed_worktree": removed_wt,
+        "deleted_branch": deleted_branch,
+    }

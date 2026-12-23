@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.0
+
+- **Opt-in Git Worktree isolation (`worktree.py`, `cli.py`)**: Added stdlib-only `worktree.py` providing isolated Git worktrees per DAG subtask (`synapse/<task_id>/<subtask_id>` under `.synapse-worktrees/` with automatic local `.git/info/exclude` registration so tracked `.gitignore` stays untouched). All `git` calls run with `shell=False` and strict identifier/path-root validation.
+- **Safe `git merge --no-ff` integrator with conflict-pause fallback (`worktree.py`)**: Verifies the base repository working tree is clean before merging; on merge conflict, immediately runs `git merge --abort`, leaves the base branch clean and untouched, preserves the subtask worktree and branch for human inspection, and returns structured `conflicted_files`.
+- **Additive CLI commands (`cli.py`)**: Added `worktree-list`, `worktree-create`, `worktree-merge` (`--cleanup`), and `worktree-remove` (`--delete-branch`, `--force`). All `v1.0.x`/`v1.1.x` contracts and 16 MCP `FORBIDDEN_TOOLS` remain unchanged.
+- **Tests (`test_v120.py`)**: Added real-Git end-to-end tests covering parallel worktree isolation, `--no-ff` merge & cleanup, conflict auto-abort & worktree preservation, dirty-base guard, token validation, and full CLI lifecycle.
+
 ## v1.1.2
 
 - **Fixed P1 atomic Windows Job Object binding & non-timeout child cleanup (`adapters.py`, `scheduler.py`)**: On Windows, `SubprocessRunner` now starts CLI subprocesses with `CREATE_SUSPENDED`, atomically binds them to the Job Object before any user code runs, and resumes the main thread via `CreateToolhelp32Snapshot`/`ResumeThread` (failing closed if Job creation, assignment, or resume fails). Non-timeout failures (e.g., HTTP 429 exit code 1 or `outcome=failed`) also terminate and verify the entire process tree before failover is allowed.

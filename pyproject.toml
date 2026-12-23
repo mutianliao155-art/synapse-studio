@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synapse-studio"
-version = "1.1.2"
+version = "1.2.0"
 description = "Lightweight, local-first, zero-dependency multi-Agent task ledger, MCP server, and controlled dispatch workbench."
 readme = "README.en.md"
 license = { text = "MIT" }
@@ -51,6 +51,7 @@ py-modules = [
     "station",
     "studio",
     "workflows",
+    "worktree",
 ]
 
 [tool.setuptools.data-files]

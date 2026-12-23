@@ -162,7 +162,70 @@ def run_cli(argv=None, env=None):
     p_takeover.add_argument("--from", dest="actor", default=None, help="Current coordinator for handoff (omit with --confirm for recovery)")
     p_takeover.add_argument("--confirm", action="store_true", help="Explicit human confirmation when taking over without --from")
 
+    p_wt_list = sub.add_parser("worktree-list", help="List Git worktrees for a repository (read-only)")
+    p_wt_list.add_argument("--repo", required=True, help="Target Git repository directory")
+    p_wt_list.add_argument("--managed-only", action="store_true", help="Show only synapse/* managed worktrees")
+
+    p_wt_create = sub.add_parser("worktree-create", help="Create an isolated Git worktree for a DAG subtask")
+    p_wt_create.add_argument("--repo", required=True, help="Target Git repository directory")
+    p_wt_create.add_argument("--task", required=True, help="Parent task ID/token")
+    p_wt_create.add_argument("--subtask", required=True, help="Subtask ID/token")
+    p_wt_create.add_argument("--base", default="HEAD", help="Base Git ref (default HEAD)")
+
+    p_wt_merge = sub.add_parser("worktree-merge", help="Safely merge a subtask worktree branch with --no-ff (auto-abort on conflict)")
+    p_wt_merge.add_argument("--repo", required=True, help="Target Git repository directory")
+    p_wt_merge.add_argument("--task", required=True, help="Parent task ID/token")
+    p_wt_merge.add_argument("--subtask", required=True, help="Subtask ID/token")
+    p_wt_merge.add_argument("--target", default=None, help="Target branch (defaults to current base branch)")
+    p_wt_merge.add_argument("--message", default=None, help="Custom merge commit message")
+    p_wt_merge.add_argument("--cleanup", action="store_true", help="Remove worktree and merged branch after clean merge")
+
+    p_wt_rm = sub.add_parser("worktree-remove", help="Remove a managed subtask Git worktree")
+    p_wt_rm.add_argument("--repo", required=True, help="Target Git repository directory")
+    p_wt_rm.add_argument("--task", required=True, help="Parent task ID/token")
+    p_wt_rm.add_argument("--subtask", required=True, help="Subtask ID/token")
+    p_wt_rm.add_argument("--delete-branch", action="store_true", help="Delete subtask branch after removing worktree")
+    p_wt_rm.add_argument("--force", action="store_true", help="Force removal even with uncommitted changes")
+
     args = p.parse_args(argv)
+    if args.cmd == "worktree-list":
+        from worktree import list_worktrees
+        wts = list_worktrees(args.repo, managed_only=bool(args.managed_only))
+        lines = [f"{w.get('branch', '(detached)')} -> {w.get('path', '')}" for w in wts]
+        return {"action": "worktree-list", "count": len(wts), "worktrees": wts, "brief": "\n".join(lines) or "(none)"}
+    if args.cmd == "worktree-create":
+        from worktree import create_subtask_worktree
+        res = create_subtask_worktree(args.repo, args.task, args.subtask, base_ref=args.base)
+        return {"action": "worktree-create", **res, "brief": f"[{res['status']}] {res['branch']} -> {res['worktree_path']}"}
+    if args.cmd == "worktree-merge":
+        from worktree import integrate_subtask_worktree
+        res = integrate_subtask_worktree(
+            args.repo,
+            args.task,
+            args.subtask,
+            target_branch=args.target,
+            commit_message=args.message,
+            cleanup=bool(args.cleanup),
+        )
+        if res.get("status") == "conflict":
+            res["action"] = "worktree-merge"
+            res["brief"] = f"[conflict] {res['branch']} -> {res['target_branch']} (aborted={res['aborted']}, files={','.join(res['conflicted_files'])})"
+            return res
+        return {
+            "action": "worktree-merge",
+            **res,
+            "brief": f"[merged] {res['branch']} -> {res['target_branch']} ({res['merge_commit'][:12]})",
+        }
+    if args.cmd == "worktree-remove":
+        from worktree import remove_subtask_worktree
+        res = remove_subtask_worktree(
+            args.repo,
+            args.task,
+            args.subtask,
+            delete_branch=bool(args.delete_branch),
+            force=bool(args.force),
+        )
+        return {"action": "worktree-remove", **res, "brief": f"[removed] {res['branch']} ({res['worktree_path']})"}
     if args.cmd == "workflow-list":
         wfs = list_workflows()
         lines = [
