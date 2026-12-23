@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.2 (2026-12-23)
+
+### Fixed (Bounded Retry & Zero-Write Guarantee on Sidecar-Free Snapshot Drift)
+- **Strictly zero-write snapshot drift handling (`station.py`)**: `_open_readonly_db()` now performs up to 3 bounded retries when a writer commits and closes between `read_bytes()` and the post-read `stat()` (leaving no `-wal`/`-shm`/`-journal` sidecars), and raises `RuntimeError` rather than falling back to `?mode=ro` if all 3 attempts still observe sidecar-free drift—guaranteeing closed stations never gain `-wal`/`-shm` sidecars under any race schedule.
+- **Tests**: Added `test_v062.py` verifying bounded retry recovery on transient commit-and-close drift and explicit refusal (with zero WAL/SHM creation) on persistent sidecar-free drift.
+
 ## v0.6.1 (2026-12-23)
 
 ### Fixed (CLI Non-Resetting Workflow Apply & Strictly Zero-Write Read-Only Preview)

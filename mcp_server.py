@@ -22,7 +22,7 @@ from workflows import assert_workflow_target_eligible, list_workflows, render_wo
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "0.6.1"
+SERVER_VERSION = "0.6.2"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",

@@ -117,32 +117,41 @@ def _open_readonly_db(db):
 
     When no -wal/-shm/-journal sidecars exist and the file is unchanged across the read,
     deserialize the bytes into an isolated query-only in-memory snapshot (strictly zero
-    filesystem writes and immune to concurrent writers). Otherwise fall back to SQLite's
-    live URI ?mode=ro reader for full WAL/journal consistency.
+    filesystem writes and immune to concurrent writers). On sidecar-free stat drift
+    (e.g. a writer committed and closed mid-read), retry up to 3 times and refuse to
+    fall back to ?mode=ro if sidecars remain absent so closed stations stay strictly
+    zero-write. When sidecars exist, fall back to SQLite's live URI ?mode=ro reader.
     """
-    if hasattr(sqlite3.Connection, "deserialize") and not _has_sqlite_sidecars(db):
-        before = db.stat()
-        raw = db.read_bytes()
-        after = db.stat()
-        if (
-            not _has_sqlite_sidecars(db)
-            and before.st_size == after.st_size
-            and before.st_mtime_ns == after.st_mtime_ns
-            and len(raw) == after.st_size
-        ):
-            buf = bytearray(raw)
-            if len(buf) >= 100 and buf[:16] == b"SQLite format 3\x00" and buf[18] == 2 and buf[19] == 2:
-                # Checkpointed WAL DB with no sidecars: switch in-memory header to legacy mode for :memory: deserialize
-                buf[18] = 1
-                buf[19] = 1
-            conn = sqlite3.connect(":memory:", check_same_thread=False)
-            try:
-                conn.deserialize(bytes(buf))
-                conn.execute("PRAGMA query_only=ON;")
-                return conn
-            except BaseException:
-                conn.close()
-                raise
+    if hasattr(sqlite3.Connection, "deserialize"):
+        for _ in range(3):
+            if _has_sqlite_sidecars(db):
+                break
+            before = db.stat()
+            raw = db.read_bytes()
+            after = db.stat()
+            if _has_sqlite_sidecars(db):
+                break
+            if (
+                before.st_size == after.st_size
+                and before.st_mtime_ns == after.st_mtime_ns
+                and len(raw) == after.st_size
+            ):
+                buf = bytearray(raw)
+                if len(buf) >= 100 and buf[:16] == b"SQLite format 3\x00" and buf[18] == 2 and buf[19] == 2:
+                    # Checkpointed WAL DB with no sidecars: switch in-memory header to legacy mode for :memory: deserialize
+                    buf[18] = 1
+                    buf[19] = 1
+                conn = sqlite3.connect(":memory:", check_same_thread=False)
+                try:
+                    conn.deserialize(bytes(buf))
+                    conn.execute("PRAGMA query_only=ON;")
+                    return conn
+                except BaseException:
+                    conn.close()
+                    raise
+        else:
+            if not _has_sqlite_sidecars(db):
+                raise RuntimeError("database changed concurrently during read-only snapshot; retry")
     conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, check_same_thread=False)
     conn.execute("PRAGMA busy_timeout=5000;")
     return conn
