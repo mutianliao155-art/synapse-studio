@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.1
+
+- **Fixed P1 contract alignment (`CONTRACTS.md`, `README.md`, `README.en.md`)**: Aligned documented station config path (`config/station.json` with `agents`/`id`/`retired`/`version`), SQLite tables (`relay_tasks`, `station`), and SSE endpoint (`GET /api/events` with `?session=` or `X-Session`) with the actual implementation.
+- **Fixed P1 standard `pip install` asset resolution (`station.py`)**: Added `sys.prefix/share/synapse-studio/profiles` fallback for `PROFILES` so `synapse-demo` and `Studio` demo-station creation work cleanly after non-editable `pip install`.
+- **Fixed P2 CLI output/error contract (`CONTRACTS.md`)**: Accurately documented `--brief` JSON fallback behavior and exit codes (`1` runtime JSON stderr vs `2` `argparse` stderr).
+- Added `test_v101.py` verifying live SQLite tables, live `/api/events?session=` SSE route, wheel-layout `PROFILES`/`HERE` fallback, and CLI error/brief contracts.
+
 ## v1.0.0
 
 - **Public contract freeze (`CONTRACTS.md`)**: Formally froze the `1.x` SQLite ledger schema, 15 CLI subcommands, MCP protocol surface (7 tools, 5 resources, 2 resource templates, 2 prompts, 16 `FORBIDDEN_TOOLS` human-approval gates), and local HTTP/SSE API contracts.

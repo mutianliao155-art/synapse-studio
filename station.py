@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
@@ -13,7 +14,12 @@ from evidence import revalidate_evidence
 from registry import Registry, Agent
 from relay import Relay
 
-PROFILES = Path(__file__).resolve().parent / "profiles"
+_MODULE_DIR = Path(__file__).resolve().parent
+PROFILES = (
+    _MODULE_DIR / "profiles"
+    if (_MODULE_DIR / "profiles").is_dir()
+    else Path(sys.prefix) / "share" / "synapse-studio" / "profiles"
+)
 
 
 def write_json(path, body):

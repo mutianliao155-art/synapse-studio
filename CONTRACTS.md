@@ -1,12 +1,12 @@
-# Synapse Studio v1.0.0 Public Contracts
+# Synapse Studio v1.x Public Contracts
 
-This document freezes the public interfaces of **Synapse Studio `v1.0.0`**. Within the `1.x` release line, breaking changes to these contracts are prohibited; additive fields/endpoints remain backward-compatible.
+This document freezes the public interfaces of **Synapse Studio `v1.x`** (current release: `v1.0.1`). Within the `1.x` release line, breaking changes to these contracts are prohibited; additive fields/endpoints remain backward-compatible.
 
-## 1. Storage & Ledger Contract (`station.json` + SQLite)
+## 1. Storage & Ledger Contract (`config/station.json` + SQLite)
 
 - **Station root layout**:
-  - `station.json` (`version: 1`, `id`, `name`, `agents`)
-  - `data/tasks.sqlite` (SQLite WAL mode, tables `relay_tasks` and `station_meta`)
+  - `config/station.json` (`version: 1`, `id`, `agents`, `retired`)
+  - `data/tasks.sqlite` (SQLite WAL mode, tables `relay_tasks` and `station`)
   - `data/lock.sqlite` (exclusive write-lock sentinel held by active mutating sessions)
   - `data/deliveries/` (in-station delivery envelopes & verified artifacts)
   - `backups/` (consistent SQLite snapshot directories containing `station.json` and `tasks.sqlite` with zero SQLite sidecars)
@@ -23,11 +23,14 @@ This document freezes the public interfaces of **Synapse Studio `v1.0.0`**. With
   - Workflows: `workflow-apply` (supports `--dry-run`; writes draft plan only, never auto-dispatches or resets running tasks)
   - Audit & maintenance: `audit-export` (`--format markdown|json`), `compact` (requires `--confirm`, blocks on running tasks or busy WAL checkpoint)
   - Relay writes: `handoff`, `recover` (requires `--confirm`)
-- **Output contract**: JSON to `stdout` (or single-line summary with `--brief`), structured `{"error": "..."}` to `stderr` with non-zero exit code on failure.
+- **Output & error contract**:
+  - Default `stdout`: JSON (except `mcp-server` which serves Stdio JSON-RPC 2.0).
+  - With `--brief`: commands that supply a human-readable `brief` (or `list` task rows) print compact text; commands without a text brief (`mcp-config`, `mcp-install`, or unmatched `resume`) fall back to JSON on `stdout`.
+  - Errors: runtime/business errors print `{"error": "..."}` JSON to `stderr` with exit code `1`; CLI argument syntax errors print standard `argparse` diagnostics to `stderr` with exit code `2`.
 
 ## 3. MCP Server Contract (`mcp_server.py`)
 
-- **Transport & Protocol**: Stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`, `serverInfo: {"name": "synapse-studio", "version": "1.0.0"}`.
+- **Transport & Protocol**: Stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`, `serverInfo: {"name": "synapse-studio", "version": "1.0.1"}`.
 - **Exposed Tools (7)**:
   - Read: `list_tasks`, `get_task`, `get_discussion`, `get_subtasks`
   - Draft/Receipt writes (behind human gates): `append_discussion`, `submit_receipt`, `apply_workflow_template`
@@ -45,7 +48,7 @@ This document freezes the public interfaces of **Synapse Studio `v1.0.0`**. With
 - **Endpoints**:
   - `GET /`, `/studio.css`, `/studio.js`, `/discover.js`, `/logo.svg`
   - `POST /api` (JSON action dispatch with monotonic `version` conflict guard)
-  - `GET /events` (Server-Sent Events real-time stream with `X-Session` or `?token=` auth and bounded subscriber slots)
+  - `GET /api/events` (Server-Sent Events real-time stream with `?session=<token>` query param or `X-Session` header auth and bounded subscriber slots)
 
 ## 5. Security & Human-in-the-Loop Invariants
 

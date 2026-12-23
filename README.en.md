@@ -1,4 +1,4 @@
-# Synapse Studio (v1.0.0)
+# Synapse Studio (v1.0.1)
 
 [中文说明](README.md) | **English** | [Public Contracts](CONTRACTS.md)
 
@@ -56,7 +56,7 @@ A lightweight, local-first, zero-dependency multi-Agent task ledger, built-in MC
    - Validates subtask DAG plans (cycle/self-dependency detection, depth/subtask caps, active assignee checks) and enforces single-click human approval with `plan_sha256` TOCTOU protection; once approved, `DagDispatcher` dispatches ready subtasks with bounded concurrency (default `max_concurrent=2`), auto-verifies and merges completed subtasks, trips a circuit breaker (`paused`) on any failure, terminates running subprocesses on `abort_plan`, and advances the parent task to `awaiting_user` once all subtasks merge.
 7. **Built-in Stdio MCP Server, Real-Time SSE Cockpit & Workflow Templates (`mcp_server.py`, `workflows.py`)**
    - Exposes a zero-dependency Stdio MCP server (`cli.py --station <dir> mcp-server`) with 7 read/draft tools, 5 resources, 2 resource templates, and 2 prompts while strictly prohibiting all 16 human-approval and maintenance actions in `FORBIDDEN_TOOLS`; includes safe dry-run/backup `cli.py mcp-install`.
-   - Includes `/events` SSE live updates, pending-approval focus with tiered alerts, inline SVG DAG visualization, and 3 built-in workflow templates (`dev-review-signoff`, `parallel-audit`, `roundtable-plan`) that always produce a `draft` DAG behind human approval.
+   - Includes `/api/events` SSE live updates, pending-approval focus with tiered alerts, inline SVG DAG visualization, and 3 built-in workflow templates (`dev-review-signoff`, `parallel-audit`, `roundtable-plan`) that always produce a `draft` DAG behind human approval.
 8. **Audit Timeline, Evidence-Chain Export, Health Self-Check & Confirmed Compaction (`audit.py`)**
    - Provides `audit-export` (Markdown/JSON with kernel-pinned `exports/` publish against TOCTOU), strictly read-only `health` (SQLite integrity, evidence re-verification, full sidecar-free backup audit), and human-confirmed `compact --confirm` (with WAL checkpoint busy gate).
 

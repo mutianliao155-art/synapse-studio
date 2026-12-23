@@ -1,4 +1,4 @@
-# Synapse Studio · 协同工坊（v1.0.0）
+# Synapse Studio · 协同工坊（v1.0.1）
 
 **中文说明** | [English](README.en.md) | [公开契约 CONTRACTS.md](CONTRACTS.md)
 
@@ -56,7 +56,7 @@
    - 支持 DAG 拆单计划校验（无环拓扑、无自依赖、深度/子任务数量上限、成员激活状态校验）与 `plan_sha256` 防篡改（TOCTOU）人工一次批准；批准后由 `DagDispatcher` 按依赖关系以受控并发上限（默认 `max_concurrent=2`）自动派发与自动验收子任务，遇异常自动熔断暂停计划，支持随时暂停/中止并强杀运行中的 CLI 子进程，父任务在全部子任务验收后自动进入 `awaiting_user` 等待最终人工确认。
 7. **内置 Stdio MCP Server、实时 SSE 驾驶舱与工作流模板（`mcp_server.py`、`workflows.py`）**
    - 通过 `cli.py --station <目录> mcp-server` 暴露标准 MCP（7 个只读/草稿工具、5 个静态资源、2 个资源模板、2 个提示词），并将全部 16 项人审与高危操作锁死在 `FORBIDDEN_TOOLS` 内；支持 `cli.py mcp-install` 安全 dry-run/备份式注入客户端配置。
-   - 驾驶舱提供 `/events` 实时 SSE 推送、待人审聚焦视图、分级提醒、内联 SVG DAG 与 3 套内置工作流模板（`dev-review-signoff`、`parallel-audit`、`roundtable-plan`，均只生成 `draft` 计划，绝不自动派发）。
+   - 驾驶舱提供 `/api/events` 实时 SSE 推送、待人审聚焦视图、分级提醒、内联 SVG DAG 与 3 套内置工作流模板（`dev-review-signoff`、`parallel-audit`、`roundtable-plan`，均只生成 `draft` 计划，绝不自动派发）。
 8. **审计时间线、证据链导出、健康自检与人工确认压实（`audit.py`）**
    - 支持 `audit-export`（Markdown/JSON，内核级目录句柄/FD 钉住发布防 TOCTOU）、只读 `health`（SQLite 完整性、证据二次核验与全量备份无旁文件自检）与人工显式 `--confirm` 的 `compact`（含 WAL checkpoint busy 门禁）。
 
