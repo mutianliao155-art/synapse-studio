@@ -351,6 +351,52 @@ class TestWorktreeV120(unittest.TestCase):
                 self.assertEqual(list(ext_target.iterdir()), [])
                 worktree.remove_subtask_worktree(repo, "t11", "s1", force=True, delete_branch=True)
 
+    def test_v123_dot_leaf_pin_regression(self):
+        import os
+        from unittest import mock
+
+        with TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            repo = root_tmp / "repo"
+            _init_repo(repo)
+            if os.name == "nt":
+                ext_target = root_tmp / "ext_leaf_escape"
+                ext_target.mkdir()
+                saved_leaf = root_tmp / "saved_leaf"
+                real_run_git = worktree._run_git
+                probe = {"attempted": False, "rename_blocked": False, "existed_before_add": False}
+
+                def race_leaf(args, cwd, **kwargs):
+                    if not probe["attempted"] and args[:2] == ["worktree", "add"]:
+                        probe["attempted"] = True
+                        leaf = repo / ".synapse-worktrees" / "tleaf" / "s1"
+                        probe["existed_before_add"] = leaf.is_dir()
+                        try:
+                            os.rename(leaf, saved_leaf)
+                        except OSError:
+                            probe["rename_blocked"] = True
+                        else:
+                            subprocess.run(
+                                ["cmd", "/c", "mklink", "/J", str(leaf), str(ext_target)],
+                                capture_output=True,
+                                check=False,
+                            )
+                    return real_run_git(args, cwd, **kwargs)
+
+                with mock.patch.object(worktree, "_run_git", side_effect=race_leaf):
+                    created = worktree.create_subtask_worktree(repo, "tleaf", "s1")
+                self.assertTrue(probe["attempted"])
+                self.assertTrue(probe["existed_before_add"])
+                self.assertTrue(probe["rename_blocked"])
+                self.assertEqual(created["status"], "created")
+                self.assertEqual(list(ext_target.iterdir()), [])
+                worktree.remove_subtask_worktree(repo, "tleaf", "s1", force=True, delete_branch=True)
+
+            # Failed git worktree add (invalid base_ref) must not leave stray empty leaf dir behind
+            with self.assertRaises(worktree.WorktreeError):
+                worktree.create_subtask_worktree(repo, "tbadref", "s1", base_ref="nonexistent_ref_xyz")
+            self.assertFalse((repo / ".synapse-worktrees" / "tbadref" / "s1").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.3
+
+- **Fixed final P1-1 leaf-directory TOCTOU junction swap (`worktree.py`)**: Inside the pinned `worktree_root` and `wt_path.parent` handles, `create_subtask_worktree` now exclusively pre-creates the empty leaf directory (`wt_path.mkdir(exist_ok=False)`) and pins `wt_path` itself with `_pin_dir_no_delete` across `git worktree add` (cleaning up the empty leaf if `git worktree add` fails).
+- **Tests (`test_v120.py`)**: Added `test_v123_dot_leaf_pin_regression` verifying Windows leaf rename blocking (`WinError 32`), zero external writes, and clean empty-leaf rollback on invalid `base_ref`.
+
 ## v1.2.2
 
 - **Fixed P1-1 residual TOCTOU junction swap (`worktree.py`)**: Added `_pin_dir_no_delete` using Windows `CreateFileW` (`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, share mode `FILE_SHARE_READ | FILE_SHARE_WRITE` without `FILE_SHARE_DELETE`) plus `GetFileInformationByHandle` reparse-point check and `GetFinalPathNameByHandleW` verification, holding pinned handles on `worktree_root` and `wt_path.parent` across `git worktree add` so renaming/replacing the root mid-flight is blocked by the OS kernel.

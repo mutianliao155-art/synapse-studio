@@ -1,4 +1,4 @@
-"""Rich task context loader, complete takeover brief builder, and provider failover policy (v1.2.2)."""
+"""Rich task context loader, complete takeover brief builder, and provider failover policy (v1.2.3)."""
 import hashlib
 import os
 import re

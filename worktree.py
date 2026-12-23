@@ -1,9 +1,10 @@
-"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.2).
+"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.3).
 
 All git invocations use `subprocess.run(..., shell=False)` with explicit argv lists.
 Worktree roots and every existing ancestor component are checked for symlinks and
-Windows reparse points (junctions), and on Windows directory handles are pinned
-without FILE_SHARE_DELETE across `git worktree add`/`remove` to block TOCTOU swaps.
+Windows reparse points (junctions), and on Windows directory handles (root, parent,
+and exclusively pre-created leaf) are pinned without FILE_SHARE_DELETE across
+`git worktree add` to block TOCTOU swaps.
 """
 from __future__ import annotations
 
@@ -428,11 +429,26 @@ def create_subtask_worktree(
         _ensure_local_git_exclude(repo_root)
     with _pin_dir_no_delete(wt_root, "worktree_root"), _pin_dir_no_delete(wt_path.parent, "worktree parent"):
         _assert_no_reparse_chain(wt_path, "worktree path")
-        if _branch_exists(repo_root, branch):
-            _run_git(["worktree", "add", str(wt_path), branch], repo_root, check=True)
-        else:
-            _run_git(["worktree", "add", "-b", branch, str(wt_path), base_token], repo_root, check=True)
-        _assert_no_reparse_chain(wt_path, "created worktree path")
+        try:
+            wt_path.mkdir(exist_ok=False)
+        except FileExistsError as exc:
+            raise WorktreeError(f"worktree path already exists: {wt_path}") from exc
+        created_ok = False
+        try:
+            with _pin_dir_no_delete(wt_path, "worktree leaf"):
+                _assert_no_reparse_chain(wt_path, "worktree leaf")
+                if _branch_exists(repo_root, branch):
+                    _run_git(["worktree", "add", str(wt_path), branch], repo_root, check=True)
+                else:
+                    _run_git(["worktree", "add", "-b", branch, str(wt_path), base_token], repo_root, check=True)
+                _assert_no_reparse_chain(wt_path, "created worktree path")
+                created_ok = True
+        finally:
+            if not created_ok and wt_path.exists() and not _is_reparse_or_symlink(wt_path):
+                try:
+                    wt_path.rmdir()
+                except OSError:
+                    pass
 
     return {
         "status": "created",
