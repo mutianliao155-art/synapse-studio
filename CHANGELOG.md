@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.2
+
+- **Fixed P1-1 residual TOCTOU junction swap (`worktree.py`)**: Added `_pin_dir_no_delete` using Windows `CreateFileW` (`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, share mode `FILE_SHARE_READ | FILE_SHARE_WRITE` without `FILE_SHARE_DELETE`) plus `GetFileInformationByHandle` reparse-point check and `GetFinalPathNameByHandleW` verification, holding pinned handles on `worktree_root` and `wt_path.parent` across `git worktree add` so renaming/replacing the root mid-flight is blocked by the OS kernel.
+- **Fixed P1-3 residual plain untracked `.synapse-worktrees` file bypass (`worktree.py`)**: Removed the `ignored_exact` filter in `_is_dirty` completely. The default managed root is already excluded via `/.synapse-worktrees/` in `.git/info/exclude`; any untracked regular file named `.synapse-worktrees` now blocks merging cleanly.
+- **Fixed P1-4 residual foreign `MERGE_HEAD` race abort (`worktree.py`)**: Bound `source_commit` (`refs/heads/<branch>`) and `merge_head_before` prior to `git merge --no-ff`; only runs `git merge --abort` when `merge_head_before` was empty, `MERGE_HEAD` after failure equals `source_commit`, stderr does not report `MERGE_HEAD exists` / pre-existing merge, and actual conflicts exist.
+- **Tests (`test_v120.py`)**: Added `test_v122_dot_residual_p1_regressions` reproducing all three Dot residual race probes against real Git and Windows directory handles.
+
 ## v1.2.1
 
 - **Fixed P1 reparse-point / junction escape across worktree root and ancestors (`worktree.py`)**: Added `_is_reparse_or_symlink` and `_assert_no_reparse_chain` (`os.lstat` + Windows `FILE_ATTRIBUTE_REPARSE_POINT = 0x0400` + `stat.S_ISLNK`) validating default root, explicit root, and every existing ancestor component before creating, resolving, or removing worktrees.

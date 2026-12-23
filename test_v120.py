@@ -262,6 +262,95 @@ class TestWorktreeV120(unittest.TestCase):
                     )
                 subprocess.run(["cmd", "/c", "rmdir", str(ancestor_link)], capture_output=True, check=False)
 
+    def test_v122_dot_residual_p1_regressions(self):
+        import os
+        from unittest import mock
+
+        with TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            repo = root_tmp / "repo"
+            _init_repo(repo)
+
+            # P1-3 residual: explicit external worktree_root + plain untracked file named .synapse-worktrees
+            ext_root = root_tmp / "ext_wt_root"
+            ext_root.mkdir()
+            wt_sub = worktree.create_subtask_worktree(repo, "t13", "s1", worktree_root=ext_root)
+            p_sub = Path(wt_sub["worktree_path"])
+            (p_sub / "feature.txt").write_text("feat", encoding="utf-8")
+            _git(p_sub, "add", ".")
+            _git(p_sub, "commit", "-m", "feat")
+            plain_lookalike = repo / ".synapse-worktrees"
+            plain_lookalike.write_text("plain untracked file", encoding="utf-8")
+            head_before = _git(repo, "rev-parse", "HEAD")
+            with self.assertRaises(worktree.WorktreeError):
+                worktree.integrate_subtask_worktree(repo, "t13", "s1", worktree_root=ext_root)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), head_before)
+            plain_lookalike.unlink()
+            worktree.remove_subtask_worktree(repo, "t13", "s1", worktree_root=ext_root, force=True, delete_branch=True)
+
+            # P1-4 residual: real human merge starts AFTER pre-check, BEFORE candidate git merge
+            wt_m = worktree.create_subtask_worktree(repo, "t14", "s1", worktree_root=ext_root)
+            p_m = Path(wt_m["worktree_path"])
+            (p_m / "m.txt").write_text("m", encoding="utf-8")
+            _git(p_m, "add", ".")
+            _git(p_m, "commit", "-m", "subtask m")
+            _git(repo, "checkout", "-b", "human-merge")
+            _git(repo, "commit", "--allow-empty", "-m", "human empty")
+            human_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "main")
+
+            real_run_git = worktree._run_git
+            injected = {"done": False}
+
+            def race_merge(args, cwd, **kwargs):
+                if not injected["done"] and args[:3] == ["merge", "--no-ff", "--no-edit"]:
+                    injected["done"] = True
+                    # Real human merge slips in right before candidate merge executes
+                    real_run_git(["merge", "--no-ff", "--no-commit", "human-merge"], Path(cwd), check=True)
+                return real_run_git(args, cwd, **kwargs)
+
+            with mock.patch.object(worktree, "_run_git", side_effect=race_merge):
+                res = worktree.integrate_subtask_worktree(repo, "t14", "s1", worktree_root=ext_root)
+            self.assertTrue(injected["done"])
+            self.assertEqual(res["status"], "conflict")
+            self.assertFalse(res["aborted"])
+            self.assertEqual(worktree._read_ref_sha(repo, "MERGE_HEAD"), human_sha)
+            _git(repo, "merge", "--abort")
+            _git(repo, "branch", "-D", "human-merge")
+            worktree.remove_subtask_worktree(repo, "t14", "s1", worktree_root=ext_root, force=True, delete_branch=True)
+
+            # P1-1 residual (Windows): pinned dir handle blocks renaming default root right before git worktree add
+            if os.name == "nt":
+                ext_target = root_tmp / "ext_escape"
+                ext_target.mkdir()
+                saved_root = root_tmp / "saved_root"
+                real_run_git2 = worktree._run_git
+                swap_result = {"attempted": False, "rename_blocked": False}
+
+                def race_add(args, cwd, **kwargs):
+                    if not swap_result["attempted"] and args[:2] == ["worktree", "add"]:
+                        swap_result["attempted"] = True
+                        default_root = repo / ".synapse-worktrees"
+                        try:
+                            os.rename(default_root, saved_root)
+                        except OSError:
+                            swap_result["rename_blocked"] = True
+                        else:
+                            subprocess.run(
+                                ["cmd", "/c", "mklink", "/J", str(default_root), str(ext_target)],
+                                capture_output=True,
+                                check=False,
+                            )
+                    return real_run_git2(args, cwd, **kwargs)
+
+                with mock.patch.object(worktree, "_run_git", side_effect=race_add):
+                    created = worktree.create_subtask_worktree(repo, "t11", "s1")
+                self.assertTrue(swap_result["attempted"])
+                self.assertTrue(swap_result["rename_blocked"])
+                self.assertEqual(created["status"], "created")
+                self.assertEqual(list(ext_target.iterdir()), [])
+                worktree.remove_subtask_worktree(repo, "t11", "s1", force=True, delete_branch=True)
+
 
 if __name__ == "__main__":
     unittest.main()

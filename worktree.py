@@ -1,23 +1,140 @@
-"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.1).
+"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.2).
 
 All git invocations use `subprocess.run(..., shell=False)` with explicit argv lists.
 Worktree roots and every existing ancestor component are checked for symlinks and
-Windows reparse points (junctions) before creating, merging, or removing worktrees.
+Windows reparse points (junctions), and on Windows directory handles are pinned
+without FILE_SHARE_DELETE across `git worktree add`/`remove` to block TOCTOU swaps.
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
+from ctypes import wintypes
 import os
 import re
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DEFAULT_WORKTREE_DIRNAME = ".synapse-worktrees"
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _IN_PROGRESS_REFS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
+
+
+def _norm_win_final_path(raw: str) -> str:
+    s = raw
+    if s.startswith("\\\\?\\UNC\\"):
+        s = "\\\\" + s[8:]
+    elif s.startswith("\\\\?\\"):
+        s = s[4:]
+    return os.path.normcase(os.path.abspath(s))
+
+
+@contextlib.contextmanager
+def _pin_dir_no_delete(path: Path, label: str = "directory") -> Iterator[None]:
+    """Hold a non-deletable, non-renameable handle on `path` on Windows to stop TOCTOU swaps.
+
+    Opening without FILE_SHARE_DELETE prevents renaming/replacing the directory while the
+    handle is open. Immediately after opening, verifies the kernel final path matches the
+    pre-validated path and that the handle itself is not a reparse point.
+    """
+    _assert_no_reparse_chain(path, label)
+    expected = path.resolve()
+    if os.name != "nt":
+        yield
+        return
+
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_WRITE = 0x00000002
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    handle = k32.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        raise WorktreeError(f"cannot pin {label} handle ({path}): winerror={err}")
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            raise WorktreeError(f"cannot inspect pinned {label} handle ({path}): winerror={err}")
+        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise WorktreeError(f"{label} handle resolved to symlink or reparse point (junction): {path}")
+
+        buf_len = 1024
+        buf = ctypes.create_unicode_buffer(buf_len)
+        n = k32.GetFinalPathNameByHandleW(handle, buf, buf_len, 0)
+        if n == 0 or n >= buf_len:
+            buf_len = max(n + 1, 2048)
+            buf = ctypes.create_unicode_buffer(buf_len)
+            n = k32.GetFinalPathNameByHandleW(handle, buf, buf_len, 0)
+        if n == 0 or n >= buf_len:
+            err = ctypes.get_last_error()
+            raise WorktreeError(f"cannot verify final path for pinned {label} ({path}): winerror={err}")
+
+        actual_norm = _norm_win_final_path(buf.value)
+        expected_norm = _norm_win_final_path(str(expected))
+        if actual_norm != expected_norm:
+            raise WorktreeError(
+                f"{label} changed during pinning (TOCTOU detected): expected {expected_norm}, got {actual_norm}"
+            )
+        yield
+    finally:
+        k32.CloseHandle(handle)
 
 
 class WorktreeError(RuntimeError):
@@ -196,18 +313,21 @@ def list_worktrees(repo_dir: str | Path, *, managed_only: bool = False) -> list[
 
 def _is_dirty(path: Path) -> tuple[bool, list[str]]:
     proc = _run_git(["status", "--porcelain"], path, check=True)
-    ignored_exact = {f"?? {DEFAULT_WORKTREE_DIRNAME}", f"?? {DEFAULT_WORKTREE_DIRNAME}/"}
-    lines = [
-        ln for ln in proc.stdout.splitlines()
-        if ln.strip() and ln.strip() not in ignored_exact
-    ]
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
     return bool(lines), lines
+
+
+def _read_ref_sha(repo_root: Path, ref: str) -> str | None:
+    proc = _run_git(["rev-parse", "-q", "--verify", ref], repo_root)
+    if proc.returncode == 0:
+        val = proc.stdout.strip()
+        return val or None
+    return None
 
 
 def _has_in_progress_op(repo_root: Path) -> str | None:
     for ref in _IN_PROGRESS_REFS:
-        proc = _run_git(["rev-parse", "-q", "--verify", ref], repo_root)
-        if proc.returncode == 0 and proc.stdout.strip():
+        if _read_ref_sha(repo_root, ref):
             return ref
     return None
 
@@ -306,10 +426,13 @@ def create_subtask_worktree(
     _assert_no_reparse_chain(wt_path, "worktree path")
     if wt_root == Path(os.path.abspath(str(repo_root / DEFAULT_WORKTREE_DIRNAME))).resolve():
         _ensure_local_git_exclude(repo_root)
-    if _branch_exists(repo_root, branch):
-        _run_git(["worktree", "add", str(wt_path), branch], repo_root, check=True)
-    else:
-        _run_git(["worktree", "add", "-b", branch, str(wt_path), base_token], repo_root, check=True)
+    with _pin_dir_no_delete(wt_root, "worktree_root"), _pin_dir_no_delete(wt_path.parent, "worktree parent"):
+        _assert_no_reparse_chain(wt_path, "worktree path")
+        if _branch_exists(repo_root, branch):
+            _run_git(["worktree", "add", str(wt_path), branch], repo_root, check=True)
+        else:
+            _run_git(["worktree", "add", "-b", branch, str(wt_path), base_token], repo_root, check=True)
+        _assert_no_reparse_chain(wt_path, "created worktree path")
 
     return {
         "status": "created",
@@ -378,14 +501,32 @@ def integrate_subtask_worktree(
             raise WorktreeError(f"checkout did not land on branch {dest_branch!r}")
 
     msg = str(commit_message or f"synapse: merge {branch} into {dest_branch}").strip()
+    source_commit = _read_ref_sha(repo_root, f"refs/heads/{branch}")
+    merge_head_before = _read_ref_sha(repo_root, "MERGE_HEAD")
     before_head = _head_commit(repo_root)
+    if merge_head_before:
+        raise WorktreeError("repository has an in-progress MERGE_HEAD operation; refusing to merge or abort")
+
     merge_proc = _run_git(["merge", "--no-ff", "--no-edit", "-m", msg, branch], repo_root)
 
     if merge_proc.returncode != 0:
+        detail = (merge_proc.stderr or merge_proc.stdout or "merge conflict").strip()
+        detail_low = detail.lower()
         conflicts = _conflicted_files(repo_root)
-        # Only abort if *this* merge created a MERGE_HEAD state.
+        merge_head_after = _read_ref_sha(repo_root, "MERGE_HEAD")
+        foreign_op = (
+            "merge_head exists" in detail_low
+            or "you have not concluded your merge" in detail_low
+            or "unresolved conflict" in detail_low
+        )
+        # Only abort if *this* exact merge commit entered MERGE_HEAD conflict state.
         aborted = False
-        if _has_in_progress_op(repo_root) == "MERGE_HEAD":
+        if (
+            not foreign_op
+            and source_commit is not None
+            and merge_head_after == source_commit
+            and (conflicts or "conflict (" in detail_low)
+        ):
             abort_proc = _run_git(["merge", "--abort"], repo_root)
             aborted = abort_proc.returncode == 0
         after_dirty, _ = _is_dirty(repo_root)
@@ -399,7 +540,7 @@ def integrate_subtask_worktree(
             "target_branch": dest_branch,
             "worktree_path": str(wt_path) if wt_path.exists() else "",
             "conflicted_files": conflicts,
-            "detail": (merge_proc.stderr or merge_proc.stdout or "merge conflict").strip(),
+            "detail": detail,
         }
 
     merge_commit = _head_commit(repo_root)

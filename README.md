@@ -1,4 +1,4 @@
-# Synapse Studio · 协同工坊（v1.2.1）
+# Synapse Studio · 协同工坊（v1.2.2）
 
 **中文说明** | [English](README.en.md) | [公开契约 CONTRACTS.md](CONTRACTS.md)
 

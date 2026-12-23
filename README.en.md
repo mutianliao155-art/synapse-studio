@@ -1,4 +1,4 @@
-# Synapse Studio (v1.2.1)
+# Synapse Studio (v1.2.2)
 
 [中文说明](README.md) | **English** | [Public Contracts](CONTRACTS.md)
 
