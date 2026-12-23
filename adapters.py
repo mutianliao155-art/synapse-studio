@@ -23,9 +23,24 @@ BASE_ENV_KEYS = (
 
 
 if os.name == "nt":
+    _CREATE_SUSPENDED = 0x00000004
+    _TH32CS_SNAPTHREAD = 0x00000004
+    _THREAD_SUSPEND_RESUME = 0x0002
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
     _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+    class _THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ThreadID", ctypes.c_uint32),
+            ("th32OwnerProcessID", ctypes.c_uint32),
+            ("tpBasePri", ctypes.c_long),
+            ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+        ]
 
     class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
         _fields_ = [
@@ -82,6 +97,40 @@ if os.name == "nt":
     _kernel32.QueryInformationJobObject.restype = ctypes.c_int
     _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     _kernel32.CloseHandle.restype = ctypes.c_int
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    _kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    _kernel32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.POINTER(_THREADENTRY32)]
+    _kernel32.Thread32First.restype = ctypes.c_int
+    _kernel32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_THREADENTRY32)]
+    _kernel32.Thread32Next.restype = ctypes.c_int
+    _kernel32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    _kernel32.OpenThread.restype = ctypes.c_void_p
+    _kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
+    _kernel32.ResumeThread.restype = ctypes.c_uint32
+
+    def _resume_win_process_threads(pid: int) -> bool:
+        snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+        if not snap or snap == _INVALID_HANDLE_VALUE:
+            return False
+        resumed = 0
+        try:
+            te = _THREADENTRY32()
+            te.dwSize = ctypes.sizeof(_THREADENTRY32)
+            ok = bool(_kernel32.Thread32First(snap, ctypes.byref(te)))
+            while ok:
+                if te.th32OwnerProcessID == pid:
+                    th = _kernel32.OpenThread(_THREAD_SUSPEND_RESUME, 0, te.th32ThreadID)
+                    if th:
+                        try:
+                            prev = _kernel32.ResumeThread(th)
+                            if prev != 0xFFFFFFFF and prev >= 1:
+                                resumed += 1
+                        finally:
+                            _kernel32.CloseHandle(th)
+                ok = bool(_kernel32.Thread32Next(snap, ctypes.byref(te)))
+        finally:
+            _kernel32.CloseHandle(snap)
+        return resumed > 0
 
     class _WinJobGuard:
         """Windows Job Object guard ensuring complete descendant process-tree termination."""
@@ -322,15 +371,75 @@ class SubprocessRunner:
         )
         win_job = None
         if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | _CREATE_SUSPENDED
             win_job = _WinJobGuard()
+            if not win_job.handle:
+                return dict(
+                    status="failed",
+                    process_tree_terminated=False,
+                    auto_result=dict(
+                        task_id=envelope.get("id"),
+                        dispatch_id=envelope.get("dispatch_id"),
+                        actor=actor,
+                        outcome="failed",
+                        done="无法创建 Windows Job Object 进程隔离容器，已拒绝启动子进程",
+                        next_step="核对本机运行环境后再决定是否重新授权",
+                    ),
+                )
         else:
             popen_kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(entry["argv"], **popen_kwargs)
         try:
             if win_job is not None:
-                win_job.assign(proc)
+                if not win_job.assign(proc):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    return dict(
+                        status="failed",
+                        process_tree_terminated=False,
+                        auto_result=dict(
+                            task_id=envelope.get("id"),
+                            dispatch_id=envelope.get("dispatch_id"),
+                            actor=actor,
+                            outcome="failed",
+                            done="无法将挂起子进程原子绑定到 Windows Job Object，已中止启动并暂停待对账",
+                            next_step="核对外部 CLI 隔离环境后再决定是否重新授权",
+                        ),
+                    )
+                if not _resume_win_process_threads(proc.pid):
+                    win_job.terminate_and_verify(proc, timeout=2.0)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    return dict(
+                        status="failed",
+                        process_tree_terminated=False,
+                        auto_result=dict(
+                            task_id=envelope.get("id"),
+                            dispatch_id=envelope.get("dispatch_id"),
+                            actor=actor,
+                            outcome="failed",
+                            done="无法恢复已绑定 Job 的 CLI 主线程，已中止进程并暂停待对账",
+                            next_step="核对外部 CLI 状态后再决定是否重新授权",
+                        ),
+                    )
             io_box = {}
 
             def _comm():
@@ -386,54 +495,65 @@ class SubprocessRunner:
                 )
             if "exc" in io_box:
                 raise io_box["exc"]
+            stdout = io_box.get("out") or ""
+            stderr = io_box.get("err") or ""
+            if proc.returncode != 0:
+                if win_job is not None:
+                    tree_terminated = win_job.terminate_and_verify(proc, timeout=2.0)
+                else:
+                    tree_terminated = _terminate_posix_process_tree(proc, timeout=2.0)
+                err_tail = (stderr or stdout).strip()[-400:]
+                detail = f"CLI 退出码 {proc.returncode}" + (f"：{err_tail}" if err_tail else "")
+                return dict(
+                    status="failed",
+                    returncode=proc.returncode,
+                    process_tree_terminated=tree_terminated,
+                    auto_result=dict(
+                        task_id=envelope.get("id"),
+                        dispatch_id=envelope.get("dispatch_id"),
+                        actor=actor,
+                        outcome="failed",
+                        done=detail,
+                        next_step="排查外部 CLI 报错后再决定是否重新授权",
+                    ),
+                )
+            raw_out = stdout.strip()
+            if len(raw_out.encode("utf-8")) > MAX_RESULT_BYTES or not raw_out:
+                return dict(
+                    status="invalid_output",
+                    auto_result=dict(
+                        task_id=envelope.get("id"),
+                        dispatch_id=envelope.get("dispatch_id"),
+                        actor=actor,
+                        outcome="failed",
+                        done="CLI 输出为空或超过大小限制，无法自动回收",
+                        next_step="检查外部 CLI 标准输出协议后再重新授权",
+                    ),
+                )
+            try:
+                parsed = json.loads(raw_out)
+            except json.JSONDecodeError:
+                return dict(
+                    status="invalid_output",
+                    auto_result=dict(
+                        task_id=envelope.get("id"),
+                        dispatch_id=envelope.get("dispatch_id"),
+                        actor=actor,
+                        outcome="failed",
+                        done="CLI 输出不是合法 JSON，无法自动回收",
+                        next_step="检查外部 CLI 输出格式后再重新授权",
+                    ),
+                )
+            if isinstance(parsed, dict) and parsed.get("outcome") == "failed":
+                if win_job is not None:
+                    tree_terminated = win_job.terminate_and_verify(proc, timeout=2.0)
+                else:
+                    tree_terminated = _terminate_posix_process_tree(proc, timeout=2.0)
+                return dict(status="completed", returncode=0, process_tree_terminated=tree_terminated, auto_result=parsed)
+            return dict(status="completed", returncode=0, auto_result=parsed)
         finally:
             if win_job is not None:
                 win_job.close()
-        stdout = io_box.get("out") or ""
-        stderr = io_box.get("err") or ""
-        if proc.returncode != 0:
-            err_tail = (stderr or stdout).strip()[-400:]
-            detail = f"CLI 退出码 {proc.returncode}" + (f"：{err_tail}" if err_tail else "")
-            return dict(
-                status="failed",
-                returncode=proc.returncode,
-                auto_result=dict(
-                    task_id=envelope.get("id"),
-                    dispatch_id=envelope.get("dispatch_id"),
-                    actor=actor,
-                    outcome="failed",
-                    done=detail,
-                    next_step="排查外部 CLI 报错后再决定是否重新授权",
-                ),
-            )
-        raw_out = stdout.strip()
-        if len(raw_out.encode("utf-8")) > MAX_RESULT_BYTES or not raw_out:
-            return dict(
-                status="invalid_output",
-                auto_result=dict(
-                    task_id=envelope.get("id"),
-                    dispatch_id=envelope.get("dispatch_id"),
-                    actor=actor,
-                    outcome="failed",
-                    done="CLI 输出为空或超过大小限制，无法自动回收",
-                    next_step="检查外部 CLI 标准输出协议后再重新授权",
-                ),
-            )
-        try:
-            parsed = json.loads(raw_out)
-        except json.JSONDecodeError:
-            return dict(
-                status="invalid_output",
-                auto_result=dict(
-                    task_id=envelope.get("id"),
-                    dispatch_id=envelope.get("dispatch_id"),
-                    actor=actor,
-                    outcome="failed",
-                    done="CLI 输出不是合法 JSON，无法自动回收",
-                    next_step="检查外部 CLI 输出格式后再重新授权",
-                ),
-            )
-        return dict(status="completed", returncode=0, auto_result=parsed)
 
 
 class Adapter(Protocol):

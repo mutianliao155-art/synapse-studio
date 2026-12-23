@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.2
+
+- **Fixed P1 atomic Windows Job Object binding & non-timeout child cleanup (`adapters.py`, `scheduler.py`)**: On Windows, `SubprocessRunner` now starts CLI subprocesses with `CREATE_SUSPENDED`, atomically binds them to the Job Object before any user code runs, and resumes the main thread via `CreateToolhelp32Snapshot`/`ResumeThread` (failing closed if Job creation, assignment, or resume fails). Non-timeout failures (e.g., HTTP 429 exit code 1 or `outcome=failed`) also terminate and verify the entire process tree before failover is allowed.
+- **Fixed P1 post-open kernel handle path verification (`evidence.py`, `context_pack.py`)**: Added `verify_open_fd_within_roots` using Windows `GetFinalPathNameByHandleW` (and POSIX `/proc/self/fd` / `F_GETPATH`) to verify the actual opened file descriptor's kernel path stays within station root and matches the pre-validated path before reading a single byte, defeating directory-junction swap TOCTOU attacks.
+- Added `v1.1.2` regression tests in `test_v110.py` covering early-spawn descendant containment, non-timeout 429 background-child cleanup, and live directory-junction swap TOCTOU rejection.
+
 ## v1.1.1
 
 - **Fixed P1 process-tree termination & anti-double-run gate (`adapters.py`, `scheduler.py`, `context_pack.py`)**: `SubprocessRunner` now binds external CLI executions to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `TerminateJobObject` + `QueryInformationJobObject` 0-PID verification) or POSIX process group (`start_new_session=True` + `os.killpg` verification). Timeout failover is blocked unless complete process-tree termination is proven.

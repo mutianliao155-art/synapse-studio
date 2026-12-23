@@ -299,7 +299,7 @@ class DagDispatcher:
                         if (
                             isinstance(adapter, CLI)
                             and isinstance(adapter.runner, SubprocessRunner)
-                            and res.get("status") == "timeout"
+                            and norm["outcome"] == "failed"
                             and tree_ok is not True
                         ):
                             tree_ok = False

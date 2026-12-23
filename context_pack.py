@@ -1,11 +1,11 @@
-"""Rich task context loader, complete takeover brief builder, and provider failover policy (v1.1.1)."""
+"""Rich task context loader, complete takeover brief builder, and provider failover policy (v1.1.2)."""
 import hashlib
 import os
 import re
 import stat
 from pathlib import Path
 
-from evidence import resolve_safe_file, revalidate_evidence
+from evidence import resolve_safe_file, revalidate_evidence, verify_open_fd_within_roots
 from roundtable import sanitize_peer_content
 
 MAX_SPEC_RAW_BYTES = 65536
@@ -36,6 +36,7 @@ def load_spec_context(station_root: Path, spec_path: str, *, max_bytes: int = MA
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(resolved), flags)
     try:
+        verify_open_fd_within_roots(fd, [root], expected_path=resolved)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("spec file must be a regular local file")

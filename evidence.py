@@ -74,6 +74,67 @@ def _check_no_link_components(base: Path, rel_parts: tuple[str, ...]) -> None:
             raise ValueError("artifact path cannot contain a symlink or junction")
 
 
+def _get_open_fd_final_path(fd: int) -> Path:
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(fd)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+        k32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+        buf_len = 512
+        buf = ctypes.create_unicode_buffer(buf_len)
+        needed = k32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, buf_len, 0)
+        if needed == 0:
+            raise ValueError("unable to verify kernel path of open file handle")
+        if needed >= buf_len:
+            buf = ctypes.create_unicode_buffer(needed + 2)
+            needed2 = k32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, needed + 2, 0)
+            if needed2 == 0 or needed2 >= needed + 2:
+                raise ValueError("unable to verify kernel path of open file handle")
+        raw = buf.value
+        if raw.startswith("\\\\?\\UNC\\"):
+            raise ValueError("UNC or network paths are forbidden")
+        if raw.startswith("\\\\?\\"):
+            raw = raw[4:]
+        return Path(raw)
+    proc_fd = Path(f"/proc/self/fd/{fd}")
+    if proc_fd.exists():
+        return Path(os.readlink(str(proc_fd))).resolve()
+    import fcntl
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if f_getpath is not None:
+        raw = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024).split(b"\x00", 1)[0]
+        return Path(os.fsdecode(raw)).resolve()
+    raise ValueError("unable to verify kernel path of open file handle on this platform")
+
+
+def verify_open_fd_within_roots(fd: int, allowed_roots, *, expected_path: Path | None = None) -> Path:
+    """Verify an already-open file descriptor's kernel path resides inside allowed_roots (defeats TOCTOU junction swaps)."""
+    roots = [Path(r).resolve() for r in allowed_roots]
+    if not roots:
+        raise ValueError("allowed_roots required")
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or getattr(st, "st_nlink", 1) > 1:
+        raise ValueError("opened file must be a regular non-hardlinked local file")
+    final_path = _get_open_fd_final_path(fd)
+    norm_final = os.path.normcase(str(final_path))
+    in_root = False
+    for r in roots:
+        norm_r = os.path.normcase(str(r))
+        if norm_final == norm_r or norm_final.startswith(norm_r + os.sep):
+            in_root = True
+            break
+    if not in_root:
+        raise ValueError("opened file handle resolved outside allowed workspace")
+    if expected_path is not None:
+        norm_exp = os.path.normcase(str(expected_path))
+        if norm_final != norm_exp:
+            raise ValueError("opened file handle diverged from verified path (possible TOCTOU swap)")
+    return final_path
+
+
 def resolve_safe_file(path_str: str, allowed_roots):
     s = _check_path_syntax(path_str)
     raw_roots = [Path(r) for r in allowed_roots]

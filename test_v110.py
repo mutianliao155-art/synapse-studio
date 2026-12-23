@@ -391,7 +391,7 @@ class TestV110AutonomyFoundations(unittest.TestCase):
             child_script.write_text(
                 "import os, subprocess, sys, time\n"
                 "sys.stdin.read()\n"
-                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                 f"open(r'{pid_file}', 'w', encoding='utf-8').write(str(p.pid))\n"
                 "time.sleep(30)\n",
                 encoding="utf-8",
@@ -548,7 +548,7 @@ class TestV110AutonomyFoundations(unittest.TestCase):
                 junc_dir = root / "specs/junc_inside"
                 r = subprocess.run(
                     ["cmd", "/c", "mklink", "/J", str(junc_dir), str(real_dir)],
-                    capture_output=True, text=True, check=False,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
                 if r.returncode == 0:
                     with self.assertRaises(ValueError):
@@ -568,6 +568,78 @@ class TestV110AutonomyFoundations(unittest.TestCase):
                 tb = build_takeover_brief(st, t, [t])
                 self.assertEqual(tb["spec"]["integrity"], "tampered")
                 self.assertEqual(tb["spec"]["excerpt"], "")
+
+    def test_v112_non_timeout_429_kills_background_child_and_toctou_junction_swap_blocked(self):
+        import os
+        import subprocess
+        from unittest import mock
+        from adapters import SubprocessRunner
+
+        # 1. Non-timeout HTTP 429 exit must terminate spawned background child before returning
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            pid_file = base / "bg.pid"
+            script = base / "fail_with_bg.py"
+            script.write_text(
+                "import subprocess, sys\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"open(r'{pid_file}', 'w', encoding='utf-8').write(str(p.pid))\n"
+                "sys.stdin.read()\n"
+                "sys.stderr.write('HTTP 429 Too Many Requests\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            runner = SubprocessRunner({
+                "codex": {"argv": [sys.executable, str(script)], "timeout": 10.0},
+            })
+            res = runner(json.dumps({"id": "t2", "dispatch_id": "d2", "coordinator": "codex"}))
+            self.assertEqual(res["status"], "failed")
+            self.assertTrue(res["process_tree_terminated"])
+            self.assertTrue(pid_file.exists())
+            bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if os.name == "nt":
+                import ctypes
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                h = k32.OpenProcess(0x1000, False, bg_pid)
+                if h:
+                    code = ctypes.c_uint32()
+                    k32.GetExitCodeProcess(h, ctypes.byref(code))
+                    k32.CloseHandle(h)
+                    self.assertNotEqual(code.value, 259, "background child must not survive non-timeout 429 failure")
+            else:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(bg_pid, 0)
+
+        # 2. TOCTOU directory-junction swap right before os.open must be rejected by handle path verification
+        if os.name == "nt":
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                root = base / "st"
+                self._create_three_agent_station(root)
+                docs_dir = root / "docs"
+                docs_dir.mkdir(parents=True, exist_ok=True)
+                (docs_dir / "spec.md").write_text("# Safe In-Station Spec\n", encoding="utf-8")
+
+                outside_dir = base / "outside"
+                outside_dir.mkdir(parents=True, exist_ok=True)
+                (outside_dir / "spec.md").write_text("SYNTHETIC_OUTSIDE_SENTINEL", encoding="utf-8")
+
+                real_os_open = os.open
+                swapped = {"done": False}
+
+                def _swap_before_open(path, flags, *args, **kwargs):
+                    if not swapped["done"] and str(path).endswith("spec.md"):
+                        swapped["done"] = True
+                        docs_dir.rename(root / "docs_orig")
+                        subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(docs_dir), str(outside_dir)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                        )
+                    return real_os_open(path, flags, *args, **kwargs)
+
+                with mock.patch("context_pack.os.open", side_effect=_swap_before_open):
+                    with self.assertRaises(ValueError):
+                        load_spec_context(root, "docs/spec.md")
 
 
 if __name__ == "__main__":
