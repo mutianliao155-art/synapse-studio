@@ -391,6 +391,15 @@ def _verify_patch_recoverable(
             )
 
 
+def _list_ignored_files(tree_dir: Path) -> list[str]:
+    proc = worktree._run_git(
+        ["-c", "core.quotepath=false", "ls-files", "--others", "--ignored", "--exclude-standard"],
+        tree_dir,
+        check=True,
+    )
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
 def archive_remove_worktree(
     repo_dir: str | Path,
     parent_id: str,
@@ -399,9 +408,15 @@ def archive_remove_worktree(
     archive_dir: str | Path,
     base_ref: str = "HEAD",
     worktree_root: str | Path | None = None,
+    confirm_remove: bool = False,
     delete_branch: bool = False,
 ) -> dict[str, Any]:
-    """Export single binary-safe .patch + .sha256, verify trial restore in isolated clone, then remove."""
+    """Export binary-safe .patch + .sha256, verify full tree trial restore, and preserve worktree by default.
+
+    Automatic `force=True` deletion is strictly forbidden. Physical removal only runs when
+    `confirm_remove=True` AND the worktree is clean with zero unarchived ignored files, using
+    safe `force=False` removal.
+    """
     repo_root = worktree._resolve_repo_root(repo_dir)
     wt_root = worktree._resolve_worktree_root(repo_root, worktree_root)
     wt_path = worktree.worktree_dir_for(repo_root, parent_id, subtask_id, worktree_root=wt_root)
@@ -411,15 +426,17 @@ def archive_remove_worktree(
     patch_path_str = ""
     patch_bytes = 0
     patch_sha256 = ""
+    dirty = False
+    ignored_files: list[str] = []
 
     if wt_path.is_dir():
         before_manifest = _snapshot_tree_hashes(wt_path)
         st = worktree.worktree_status(wt_path, base_ref=base_commit)
         ahead = int(st.get("ahead_commits", 0) or 0)
         dirty = bool(st.get("dirty"))
+        ignored_files = _list_ignored_files(wt_path)
         if dirty or ahead > 0:
             parts: list[str] = []
-            # Single unified diff from base_commit to working tree covers committed + staged + unstaged
             tracked = worktree._run_git(
                 ["-c", "core.quotepath=false", "diff", "--binary", base_commit],
                 wt_path,
@@ -447,7 +464,7 @@ def archive_remove_worktree(
 
             patch_text = ("\n".join(parts) + "\n") if parts else ""
             if not patch_text.strip():
-                raise worktree.WorktreeError("dirty/unmerged worktree produced empty patch; refusing to remove")
+                raise worktree.WorktreeError("dirty/unmerged worktree produced empty patch; preserving worktree")
             adir = Path(os.path.abspath(str(archive_dir)))
             adir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -473,19 +490,34 @@ def archive_remove_worktree(
             patch_bytes = patch_file.stat().st_size
             patch_sha256 = actual_sha
 
-    removed = worktree.remove_subtask_worktree(
-        repo_root,
-        parent_id,
-        subtask_id,
-        worktree_root=wt_root,
-        delete_branch=delete_branch,
-        force=True,
-    )
+    removed: dict[str, Any] | None = None
+    removed_worktree = False
+    if confirm_remove and wt_path.is_dir():
+        if dirty:
+            raise worktree.WorktreeError(
+                f"refusing to force-remove dirty worktree ({wt_path}); patch archived at {patch_path_str or '(none)'}"
+            )
+        if ignored_files:
+            raise worktree.WorktreeError(
+                f"refusing to remove worktree with unarchived ignored files ({len(ignored_files)}): {wt_path}"
+            )
+        removed = worktree.remove_subtask_worktree(
+            repo_root,
+            parent_id,
+            subtask_id,
+            worktree_root=wt_root,
+            delete_branch=delete_branch,
+            force=False,
+        )
+        removed_worktree = bool(removed.get("removed_worktree"))
+
     return {
-        "status": "archived_removed",
+        "status": "archived_removed" if removed_worktree else "archived_preserved",
         "branch": branch,
         "patch_path": patch_path_str,
         "patch_bytes": patch_bytes,
         "patch_sha256": patch_sha256,
+        "removed_worktree": removed_worktree,
+        "worktree_preserved": wt_path.is_dir(),
         "removed": removed,
     }

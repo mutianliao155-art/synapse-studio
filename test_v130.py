@@ -75,6 +75,7 @@ class TestSynapseV130(unittest.TestCase):
             (wt_path / "app.py").write_text("print('v130-commit')\nprint('v130-dirty')\n", encoding="utf-8")
             (wt_path / "extra.txt").write_text("new untracked file\n", encoding="utf-8")
 
+            # Default archive-remove archives verified patch + sha256 and PRESERVES worktree
             removed = cli.run_cli([
                 "worktree-archive-remove",
                 "--repo", str(repo),
@@ -82,7 +83,9 @@ class TestSynapseV130(unittest.TestCase):
                 "--subtask", "sub-dirty",
                 "--archive-dir", str(arch),
             ])
-            self.assertEqual(removed["status"], "archived_removed")
+            self.assertEqual(removed["status"], "archived_preserved")
+            self.assertFalse(removed["removed_worktree"])
+            self.assertTrue(wt_path.is_dir())
             patch_path = Path(removed["patch_path"])
             self.assertTrue(patch_path.is_file())
             self.assertGreater(patch_path.stat().st_size, 0)
@@ -91,6 +94,32 @@ class TestSynapseV130(unittest.TestCase):
                 removed["patch_sha256"],
             )
             self.assertTrue(patch_path.with_suffix(".patch.sha256").is_file())
+
+            # Dirty worktree with --confirm-remove refuses force removal and preserves tree
+            with self.assertRaises(Exception):
+                cli.run_cli([
+                    "worktree-archive-remove",
+                    "--repo", str(repo),
+                    "--task", "task-02",
+                    "--subtask", "sub-dirty",
+                    "--archive-dir", str(arch),
+                    "--confirm-remove",
+                ])
+            self.assertTrue(wt_path.is_dir())
+
+            # Once clean with zero ignored files, --confirm-remove safely removes without force
+            _git(wt_path, "add", "-A")
+            _git(wt_path, "commit", "-m", "clean before remove")
+            removed_clean = cli.run_cli([
+                "worktree-archive-remove",
+                "--repo", str(repo),
+                "--task", "task-02",
+                "--subtask", "sub-dirty",
+                "--archive-dir", str(arch),
+                "--confirm-remove",
+            ])
+            self.assertEqual(removed_clean["status"], "archived_removed")
+            self.assertTrue(removed_clean["removed_worktree"])
             self.assertFalse(wt_path.exists())
 
     def test_archive_remove_preserves_worktree_on_concurrent_drift(self):

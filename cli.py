@@ -174,12 +174,13 @@ def run_cli(argv=None, env=None):
     p_wt_create.add_argument("--autonomy", choices=("L1", "L2", "L3"), default="L2",
                              help="Autonomy level (L1 read-only forbids creating writable worktree)")
 
-    p_wt_arch = sub.add_parser("worktree-archive-remove", help="Archive dirty/unmerged worktree to verified .patch then remove")
+    p_wt_arch = sub.add_parser("worktree-archive-remove", help="Archive dirty/unmerged worktree to verified .patch (preserves tree unless --confirm-remove on clean tree)")
     p_wt_arch.add_argument("--repo", required=True, help="Target Git repository directory")
     p_wt_arch.add_argument("--task", required=True, help="Parent task ID/token")
     p_wt_arch.add_argument("--subtask", required=True, help="Subtask ID/token")
     p_wt_arch.add_argument("--archive-dir", required=True, help="Directory to store verified .patch and .sha256")
     p_wt_arch.add_argument("--base", default="HEAD", help="Base Git ref (default HEAD)")
+    p_wt_arch.add_argument("--confirm-remove", action="store_true", help="Explicit human confirmation to remove a clean worktree (never forces)")
     p_wt_arch.add_argument("--delete-branch", action="store_true", help="Delete subtask branch after removing worktree")
 
     p_st_ev = sub.add_parser("stream-events", help="Read unified JSONL discussion stream events for a task (read-only)")
@@ -234,9 +235,10 @@ def run_cli(argv=None, env=None):
             args.subtask,
             archive_dir=args.archive_dir,
             base_ref=args.base,
+            confirm_remove=bool(args.confirm_remove),
             delete_branch=bool(args.delete_branch),
         )
-        return {"action": "worktree-archive-remove", **res, "brief": f"[archived_removed] {res['branch']} patch={res['patch_path'] or '(clean)'}"}
+        return {"action": "worktree-archive-remove", **res, "brief": f"[{res['status']}] {res['branch']} patch={res['patch_path'] or '(clean)'}"}
     if args.cmd == "worktree-merge":
         from worktree import integrate_subtask_worktree
         res = integrate_subtask_worktree(
