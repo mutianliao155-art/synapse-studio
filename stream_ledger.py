@@ -345,8 +345,29 @@ def create_worktree_with_autonomy(
     return res
 
 
-def _verify_patch_recoverable(repo_root: Path, base_commit: str, patch_file: Path) -> None:
-    """Verify in an isolated temporary clone of base_commit that `patch_file` applies cleanly."""
+def _snapshot_tree_hashes(tree_dir: Path) -> dict[str, str]:
+    """Compute SHA-256 manifest of all tracked + non-ignored untracked files under `tree_dir`."""
+    tracked = worktree._run_git(["-c", "core.quotepath=false", "ls-files"], tree_dir, check=True).stdout.splitlines()
+    untracked = worktree._run_git(
+        ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+        tree_dir,
+        check=True,
+    ).stdout.splitlines()
+    manifest: dict[str, str] = {}
+    for rel in sorted({ln.strip() for ln in (tracked + untracked) if ln.strip()}):
+        fpath = tree_dir / rel
+        if fpath.is_file() and not fpath.is_symlink():
+            manifest[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    return manifest
+
+
+def _verify_patch_recoverable(
+    repo_root: Path,
+    base_commit: str,
+    patch_file: Path,
+    expected_manifest: dict[str, str],
+) -> None:
+    """Verify in an isolated temp clone that `patch_file` applies cleanly AND matches original tree byte-for-byte."""
     with tempfile.TemporaryDirectory(prefix="synapse-verify-") as tmp:
         clone_dir = Path(tmp) / "restore"
         worktree._run_git(["clone", "--no-checkout", str(repo_root), str(clone_dir)], Path(tmp), check=True)
@@ -362,6 +383,11 @@ def _verify_patch_recoverable(repo_root: Path, base_commit: str, patch_file: Pat
             detail = (app.stderr or app.stdout or "git apply failed").strip()
             raise worktree.WorktreeError(
                 f"archived patch failed trial restore ({patch_file}); preserving worktree: {detail}"
+            )
+        restored_manifest = _snapshot_tree_hashes(clone_dir)
+        if restored_manifest != expected_manifest:
+            raise worktree.WorktreeError(
+                f"restored tree manifest differs from original worktree ({patch_file}); preserving worktree"
             )
 
 
@@ -387,6 +413,7 @@ def archive_remove_worktree(
     patch_sha256 = ""
 
     if wt_path.is_dir():
+        before_manifest = _snapshot_tree_hashes(wt_path)
         st = worktree.worktree_status(wt_path, base_ref=base_commit)
         ahead = int(st.get("ahead_commits", 0) or 0)
         dirty = bool(st.get("dirty"))
@@ -435,7 +462,12 @@ def archive_remove_worktree(
             actual_sha = hashlib.sha256(patch_file.read_bytes()).hexdigest()
             if actual_sha != expected_sha:
                 raise worktree.WorktreeError(f"archived patch SHA-256 mismatch: {patch_file}")
-            _verify_patch_recoverable(repo_root, base_commit, patch_file)
+            _verify_patch_recoverable(repo_root, base_commit, patch_file, before_manifest)
+            final_manifest = _snapshot_tree_hashes(wt_path)
+            if final_manifest != before_manifest:
+                raise worktree.WorktreeError(
+                    f"worktree changed concurrently during archive verification; preserving worktree: {wt_path}"
+                )
             patch_file.with_suffix(".patch.sha256").write_text(f"{actual_sha}  {patch_file.name}\n", encoding="utf-8")
             patch_path_str = str(patch_file)
             patch_bytes = patch_file.stat().st_size

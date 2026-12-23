@@ -93,6 +93,33 @@ class TestSynapseV130(unittest.TestCase):
             self.assertTrue(patch_path.with_suffix(".patch.sha256").is_file())
             self.assertFalse(wt_path.exists())
 
+    def test_archive_remove_preserves_worktree_on_concurrent_drift(self):
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            arch = tmp_path / "patches"
+            _init_repo(repo)
+            created = cli.run_cli([
+                "worktree-create", "--repo", str(repo), "--task", "task-drift", "--subtask", "sub-1", "--autonomy", "L2",
+            ])
+            wt_path = Path(created["worktree_path"])
+            (wt_path / "app.py").write_text("print('v130-drift')\n", encoding="utf-8")
+
+            orig_verify = stream_ledger._verify_patch_recoverable
+
+            def mutate_mid_flight(repo_root, base_commit, patch_file, expected_manifest):
+                orig_verify(repo_root, base_commit, patch_file, expected_manifest)
+                (wt_path / "late.txt").write_text("concurrent write\n", encoding="utf-8")
+
+            stream_ledger._verify_patch_recoverable = mutate_mid_flight
+            try:
+                with self.assertRaises(Exception):
+                    stream_ledger.archive_remove_worktree(repo, "task-drift", "sub-1", archive_dir=arch)
+                self.assertTrue(wt_path.is_dir())
+                self.assertTrue((wt_path / "late.txt").is_file())
+            finally:
+                stream_ledger._verify_patch_recoverable = orig_verify
+
     def test_jsonl_stream_schema_redaction_corrupt_count_and_projection(self):
         with TemporaryDirectory() as tmp:
             sdir = Path(tmp) / "stream"
