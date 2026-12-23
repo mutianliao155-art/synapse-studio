@@ -20,20 +20,20 @@ ROOT = Path(__file__).resolve().parent
 
 class TestV100ContractFreezeAndPackaging(unittest.TestCase):
     def test_version_consistency_across_release_surfaces(self):
-        self.assertEqual(SERVER_VERSION, "1.2.4")
+        self.assertEqual(SERVER_VERSION, "1.3.0")
         meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "synapse-studio")
-        self.assertEqual(meta["project"]["version"], "1.2.4")
+        self.assertEqual(meta["project"]["version"], "1.3.0")
         self.assertEqual(meta["project"]["dependencies"], [])
         scripts = meta["project"]["scripts"]
         self.assertEqual(scripts["synapse-studio"], "studio:main")
         self.assertEqual(scripts["synapse-cli"], "cli:main")
         self.assertEqual(scripts["synapse-demo"], "demo:main")
 
-        self.assertIn("v1.2.4", (ROOT / "index.html").read_text(encoding="utf-8"))
-        self.assertIn("v1.2.4", (ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn("v1.2.4", (ROOT / "README.en.md").read_text(encoding="utf-8"))
-        self.assertIn("## v1.2.4", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertIn("v1.3.0", (ROOT / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("v1.3.0", (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("v1.3.0", (ROOT / "README.en.md").read_text(encoding="utf-8"))
+        self.assertIn("## v1.3.0", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
         self.assertTrue((ROOT / "CONTRACTS.md").is_file())
         self.assertIn("demo.py", FILES)
         self.assertIn("CONTRACTS.md", FILES)

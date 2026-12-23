@@ -25,3 +25,15 @@ dialog .person{padding:10px 0}dialog .person .link{padding:3px}dialog .person em
 .attention-btn.is-on{background:#d97706;border-color:#d97706;color:#fff}
 .notify-btn{color:var(--soft)}
 .notify-btn.is-on{background:#e4f6f1;border-color:#0f766e;color:#0f766e}
+
+
+/* v1.3.0 Three-Column Discussion Stream */
+.stream-3col{display:grid;grid-template-columns:minmax(200px,240px) minmax(320px,1.4fr) minmax(260px,1fr);gap:12px;align-items:start}
+@media(max-width:1100px){.stream-3col{grid-template-columns:1fr}}
+.stream-col{min-width:0}
+.stream-list,.stream-feed{display:grid;gap:8px;max-height:60vh;overflow-y:auto;margin-top:8px}
+.stream-item{text-align:left;padding:8px 10px;border:1px solid var(--line,#dce3ec);border-radius:8px;background:#f8fafc;display:grid;gap:3px;cursor:pointer}
+.stream-item.on,.stream-ev.on{border-color:#0f766e;background:#f0fdfa}
+.stream-ev{padding:8px 10px;border:1px solid var(--line,#dce3ec);border-radius:8px;background:#fff;cursor:pointer}
+.stream-pre{margin:4px 0 0;white-space:pre-wrap;word-break:break-word;font:inherit;font-size:12.5px}
+.stream-code{margin:0;padding:10px;background:#0f172a;color:#e2e8f0;border-radius:8px;font:12px/1.5 Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:62vh;overflow:auto}

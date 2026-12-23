@@ -19,6 +19,7 @@ from adapters import CLI
 from audit import compact_station_ledger, export_audit_bundle, station_health_check
 from scheduler import DagDispatcher
 from station import Station, Agent, PROFILES, write_json, read
+import stream_ledger
 from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
 
 _MODULE_DIR = Path(__file__).resolve().parent
@@ -514,6 +515,68 @@ class Studio:
                                  ("reason","target","progress","done","next_step") if k in d})
                         if action in ("pause","deliver","handoff","recover"):
                             self._cancel_worker(i)
+                    elif action == "stream_events":
+                        tid = str(d.get("id") or "").strip()
+                        sdir = stream_ledger.stream_dir_for_station(self.s.root)
+                        raw_stream = stream_ledger.read_events(sdir, tid, limit=int(d.get("limit") or 200))
+                        tasks_all = [json.loads(row[0]) for row in r.db.execute("SELECT body FROM relay_tasks")]
+                        hit = next((t for t in tasks_all if t.get("id") == tid), None)
+                        merged = stream_ledger.merge_projection_and_stream(hit, raw_stream)
+                        return dict(self.state(), stream=merged)
+                    elif action == "stream_post":
+                        tid = str(d.get("id") or "").strip()
+                        tasks_all = [json.loads(row[0]) for row in r.db.execute("SELECT body FROM relay_tasks")]
+                        hit = next((t for t in tasks_all if t.get("id") == tid), None)
+                        if hit is None:
+                            raise ValueError("任务不存在，拒绝写入讨论流")
+                        text = str(d.get("text") or "").strip()
+                        if not text or len(text) > 4000:
+                            raise ValueError("消息内容需为 1-4000 字符")
+                        sdir = stream_ledger.stream_dir_for_station(self.s.root)
+                        # Server pins agent to 'human'; never trust caller-claimed identity
+                        ev = stream_ledger.append_event(
+                            sdir,
+                            task_id=tid,
+                            agent="human",
+                            kind="message",
+                            status="done",
+                            title=text.splitlines()[0][:80],
+                            summary=text,
+                            trace={"source": "studio_ui"},
+                        )
+                        result["stream"] = stream_ledger.merge_projection_and_stream(hit, stream_ledger.read_events(sdir, tid))
+                        result["stream_event"] = ev
+                    elif action == "stream_approve":
+                        tid = str(d.get("id") or "").strip()
+                        tasks_all = [json.loads(row[0]) for row in r.db.execute("SELECT body FROM relay_tasks")]
+                        hit = next((t for t in tasks_all if t.get("id") == tid), None)
+                        if hit is None:
+                            raise ValueError("任务不存在，拒绝写入复核标注")
+                        decision = str(d.get("decision") or "").strip().lower()
+                        if decision not in ("approved", "rejected", "waiting_approval"):
+                            raise ValueError("无效审批决策")
+                        note = str(d.get("note") or "").strip()
+                        sdir = stream_ledger.stream_dir_for_station(self.s.root)
+                        st_map = {"approved": "done", "rejected": "failed", "waiting_approval": "waiting_approval"}
+                        g_map = {"approved": "PASS", "rejected": "FAIL", "waiting_approval": "PENDING"}
+                        ev = stream_ledger.append_event(
+                            sdir,
+                            task_id=tid,
+                            agent="human",
+                            kind="gate",
+                            status=st_map[decision],
+                            title="人工复核标注：通过" if decision == "approved" else ("人工复核标注：驳回" if decision == "rejected" else "标记等待人工复核"),
+                            summary=note or decision,
+                            gate_result=g_map[decision],
+                            trace={
+                                "source": "studio_ui",
+                                "decision": decision,
+                                "advisory_only": True,
+                                "authoritative_approval": False,
+                            },
+                        )
+                        result["stream"] = stream_ledger.merge_projection_and_stream(hit, stream_ledger.read_events(sdir, tid))
+                        result["stream_event"] = ev
                     else:
                         raise ValueError("未知操作")
             self._bump_version(reason=action, task_id=str(result.get("selected", d.get("id", ""))))

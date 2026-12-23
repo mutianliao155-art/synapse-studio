@@ -77,8 +77,9 @@ function connectEvents(){
  }catch(_){es=null}
 }
 window.addEventListener('beforeunload',disconnectEvents)
-const names=['工作概览','任务中心','Agent 管理','协作记录','工作站管理','备份与迁移']
-const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M5 3h14v18H5zM8 9h8M8 14h8','M16 21v-3a7 5 0 0 0-14 0v3M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4q7 4 0 7M18 14q5 1 4 7','M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v6l4 2','M2 4h20v13H2zM12 17v4M7 21h10','M4 10v11h16V10M2 4h20v6H2zM9 14h6']
+const names=['工作概览','任务中心','Agent 管理','协作记录','工作站管理','备份与迁移','讨论流']
+const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M5 3h14v18H5zM8 9h8M8 14h8','M16 21v-3a7 5 0 0 0-14 0v3M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4q7 4 0 7M18 14q5 1 4 7','M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v6l4 2','M2 4h20v13H2zM12 17v4M7 21h10','M4 10v11h16V10M2 4h20v6H2zM9 14h6','M3 5h5v14H3zM10 5h5v14h-5zM17 5h4v14h-4z']
+let streamTaskId='', streamData=null, streamSelEvId='', streamRightTab='trace'
 const states={pending:'待处理',authorized:'已授权',running:'执行中',paused:'已暂停',awaiting_user:'待确认',merged:'已完成',active:'可用',disabled:'停用',unavailable:'不可用'}
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 const btn=(label,op,value='',cls='')=>`<button type="button" class="${cls}" data-op="${op}" data-value="${esc(value)}">${esc(label)}</button>`
@@ -126,7 +127,8 @@ async function api(action,data={}){
  if(r.warning)message(r.warning)
  if(r.error){render();if(action==='dispatch'&&s.tasks?.some(t=>t.id===data.id))detail(data.id);if(r.error.includes('刷新页面'))modal.close();throw Error(r.error)}
  modal.close()
- if(['open','recent','create','restore','demo'].includes(action))page=0
+ if(r.stream){streamData=r.stream;if(r.stream.events&&!r.stream.events.some(e=>e.id===streamSelEvId))streamSelEvId=r.stream.events[r.stream.events.length-1]?.id||''}
+ if(['open','recent','create','restore','demo'].includes(action)){page=0;streamTaskId='';streamData=null}
  render()
  if(r.health){
   const h=r.health,b=h.backups||{},ls=h.ledger_stats||{}
@@ -170,8 +172,19 @@ function render(){
  if(page===3)html+=card(ts.filter(t=>t.checkpoints.length+t.coordinator_history.length).map(t=>tasks([t])+historyOf(t)).join('')||'还没有交接或进度记录。')
  if(page===4)html+=card('<div class="row between"><div><h2>当前工作站</h2>'+esc(s.root)+'<small>'+s.identity+'</small></div>'+btn('健康自检','health')+'</div>')+stations()
  if(page===5)html+='<div class="grid">'+card('<h2>成员配置</h2><p>只导出成员、状态与能力，不含任务。新建工作站时可导入。</p>'+btn('导出配置','export'))+card('<h2>任务快照</h2><p>包含成员和任务账本，不含交付文件。仅恢复到新目录。</p><div class="row">'+primary('创建备份','backup')+btn('恢复备份','restore')+'</div>')+card('<h2>审计与账本维护</h2><p>导出完整审批时间线与产物 SHA-256 证据链，或执行只读健康自检与人工压缩。</p><div class="row">'+btn('导出审计报告 (MD)','audit_export_md')+btn('导出审计数据 (JSON)','audit_export_json')+btn('健康与备份自检','health')+btn('压缩账本','compact')+'</div>')+'</div>'+card('当前目录　'+esc(s.root)+(s.demo?'　体验数据及备份会在退出后删除。':''))
+ if(page===6)html+=renderStreamPage(visibleTs)
  main.innerHTML=html
  syncPoll()
+}
+function renderStreamPage(ts){
+ if(!streamTaskId&&ts.length)streamTaskId=ts[0].id
+ const evs=(streamData&&streamData.task_id===streamTaskId&&Array.isArray(streamData.events))?streamData.events:[]
+ const selEv=evs.find(e=>e.id===streamSelEvId)||evs[evs.length-1]||null
+ const left='<section class="card stream-col"><h2>任务树 ('+ts.length+')</h2><div class="stream-list">'+(ts.map(t=>`<button type="button" class="stream-item ${t.id===streamTaskId?'on':''}" data-op="stream_select" data-value="${esc(t.id)}"><b>${esc(t.title)}</b><small>${esc(t.project)} · ${esc(t.coordinator)} · ${esc(states[t.state]||t.state)}</small></button>`).join('')||'<p>暂无任务</p>')+'</div></section>'
+ const mid='<section class="card stream-col"><div class="row between"><h2>Coordinator 讨论流</h2><div class="row">'+btn('刷新流','stream_reload',streamTaskId)+primary('标记通过','stream_approve_ok',streamTaskId)+btn('标记驳回','stream_approve_no',streamTaskId)+'</div></div><div class="stream-feed">'+(evs.map(e=>`<article class="stream-ev ${selEv&&selEv.id===e.id?'on':''}" data-op="stream_ev" data-value="${esc(e.id)}"><div class="row between"><b>${esc(e.agent)} · ${esc(e.kind)}</b><small>${esc(e.gate_result||e.status)} · ${esc((e.ts||'').slice(0,19))}</small></div><div>${esc(e.title)}</div><pre class="stream-pre">${esc(e.summary||'')}</pre></article>`).join('')||'<p>点击左侧任务加载讨论流，或在下方发消息。</p>')+'</div><div class="row space"><input id="stream-input" placeholder="发送讨论消息或审批备注（严禁自动 merge/push/tag）">'+primary('发送','stream_send',streamTaskId)+'</div></section>'
+ const rightBody=streamRightTab==='jsonl'?`<pre class="stream-code">${esc(streamData?.jsonl||'')}</pre>`:`<pre class="stream-code">${esc(selEv?JSON.stringify(selEv,null,2):'点击中间事件查看 Trace')}</pre>`
+ const right='<section class="card stream-col"><div class="row space">'+btn('Trace','stream_rtab','trace',streamRightTab==='trace'?'primary':'')+btn('JSONL','stream_rtab','jsonl',streamRightTab==='jsonl'?'primary':'')+'</div>'+rightBody+'</section>'
+ return '<div class="stream-3col">'+left+mid+right+'</div>'
 }
 function historyOf(t){
  return t.coordinator_history.map(h=>'<p>'+esc(h.from+' → '+h.to+' · '+h.reason)+'<small>'+esc(h.time)+'</small></p>').join('')+t.checkpoints.map(c=>'<p>'+esc(c.actor+' · '+c.progress+'% · '+c.done)+'</p>').join('')
@@ -381,6 +394,11 @@ document.addEventListener('click',e=>{
  return api(op,{id:v})
  }
  if(op==='health')return api('health')
+ if(op==='stream_select'||op==='stream_reload'){streamTaskId=v;if(streamTaskId)return api('stream_events',{id:streamTaskId});return}
+ if(op==='stream_ev'){streamSelEvId=v;streamRightTab='trace';render();return}
+ if(op==='stream_rtab'){streamRightTab=v||'trace';render();return}
+ if(op==='stream_send'){const txt=($('#stream-input')?.value||'').trim();if(!txt||!streamTaskId)return;return api('stream_post',{id:streamTaskId,text:txt})}
+ if(op==='stream_approve_ok'||op==='stream_approve_no'){if(!streamTaskId)return;const note=($('#stream-input')?.value||'').trim();return api('stream_approve',{id:streamTaskId,decision:op==='stream_approve_ok'?'approved':'rejected',note})}
  if(op==='audit_export_md')return api('audit_export',{format:'markdown'})
  if(op==='audit_export_json')return api('audit_export',{format:'json'})
  if(op==='audit_export_task')return api('audit_export',{format:'markdown',id:v})

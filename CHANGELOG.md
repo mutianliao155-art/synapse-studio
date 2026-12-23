@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.0
+
+- **Added L1/L2/L3 Autonomy Guardrails & Verified Archive-Remove (`stream_ledger.py`, `cli.py`)**: Reuses the Dot-signed `worktree.py` (v1.2.4) kernel without modification. `worktree-create --autonomy L1|L2|L3` hard-blocks writable worktree creation on `L1`; `worktree-archive-remove` exports binary-safe, quotepath-safe `.patch` + `.patch.sha256` archives and verifies non-empty SHA-256 integrity before removing dirty or unmerged worktrees.
+- **Added Unified JSONL Discussion Stream & SQLite Projection (`stream_ledger.py`, `cli.py`, `studio.py`)**: Per-task `<station>/data/stream/<task_id>.jsonl` with 12-field schema, cross-process file lock, collision-resistant `sanitize_task_id`, explicit `corrupt_lines` reporting, recursive `trace` secret redaction, and deterministic projection from authoritative SQLite ledger tasks.
+- **Added Three-Column Discussion Stream View (`studio.js`, `studio.css`)**: Left task tree, center coordinator stream & approval cards, right Trace/JSONL inspector, reusing existing `/api/events` SSE and strict `Host` + `Origin` + `X-Session` auth.
+- **Tests (`test_v130.py`)**: Full coverage for L1 refusal, dirty patch + SHA-256 archive-remove, JSONL schema/corrupt-line/redaction/projection, CLI subcommands, and Studio stream API actions.
+
 ## v1.2.4
 
 - **Fixed P1 in-place leaf reparse via shared write handle (`worktree.py`)**: Tightened `_pin_dir_no_delete` share mode from `FILE_SHARE_READ | FILE_SHARE_WRITE` to `FILE_SHARE_READ` only (disallowing both concurrent write and delete/rename handles while `git worktree add` runs).
