@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.1 (2026-12-23)
+
+### Fixed (CLI Non-Resetting Workflow Apply & Strictly Zero-Write Read-Only Preview)
+- **Non-resetting CLI `workflow-apply` (`cli.py`)**: Opened the write path with `Station(root, key, skip_reset=True)` (matching MCP's non-resetting path) so rejecting a locked plan or applying a template to an unrelated task never triggers `_reset_execution()` to pause active tasks or clear `active_dispatch`, and coexists cleanly with a live station.
+- **Strictly zero-write read-only inspection (`station.py`)**: Added `_open_readonly_db()` so `inspect_only=True` (including `workflow-apply --dry-run`) and `Station.restore()` deserialize cleanly closed stations (verified free of `-wal`/`-shm`/`-journal` sidecars and unchanged across the read) into an isolated `PRAGMA query_only=ON` in-memory snapshot—eliminating sidecar creation, mtime mutations, and `immutable=1` TOCTOU hazards—while falling back to live `?mode=ro` whenever sidecars exist or a station is actively open.
+- **Tests**: Added `test_v061.py` covering non-resetting CLI `workflow-apply` (rejected locked targets, unrelated tasks, and live-station coexistence) and strictly zero-write closed-station `--dry-run` plus live-station WAL visibility.
+
 ## v0.6.0 (2026-12-23)
 
 ### Added (Reusable Multi-Agent Workflow Templates)

@@ -251,7 +251,7 @@ def run_cli(argv=None, env=None):
                     brief=f"[dry-run] {args.template} -> {hit['id'][:8]} ({len(plan['subtasks'])} subtasks)",
                 )
         key = object()
-        with Station(root, key) as st:
+        with Station(root, key, skip_reset=True) as st:
             tasks = _load_tasks(st.relay.db)
             hit = _resolve_by_id(tasks, args.task_id)
             assert_workflow_target_eligible(hit)

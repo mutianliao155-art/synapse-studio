@@ -108,6 +108,46 @@ def verify(db, identity):
         raise ValueError("station identity mismatch")
 
 
+def _has_sqlite_sidecars(db):
+    return any(db.with_name(db.name + s).exists() for s in ("-wal", "-shm", "-journal"))
+
+
+def _open_readonly_db(db):
+    """Open SQLite read-only without creating WAL/SHM sidecars on a cleanly closed DB.
+
+    When no -wal/-shm/-journal sidecars exist and the file is unchanged across the read,
+    deserialize the bytes into an isolated query-only in-memory snapshot (strictly zero
+    filesystem writes and immune to concurrent writers). Otherwise fall back to SQLite's
+    live URI ?mode=ro reader for full WAL/journal consistency.
+    """
+    if hasattr(sqlite3.Connection, "deserialize") and not _has_sqlite_sidecars(db):
+        before = db.stat()
+        raw = db.read_bytes()
+        after = db.stat()
+        if (
+            not _has_sqlite_sidecars(db)
+            and before.st_size == after.st_size
+            and before.st_mtime_ns == after.st_mtime_ns
+            and len(raw) == after.st_size
+        ):
+            buf = bytearray(raw)
+            if len(buf) >= 100 and buf[:16] == b"SQLite format 3\x00" and buf[18] == 2 and buf[19] == 2:
+                # Checkpointed WAL DB with no sidecars: switch in-memory header to legacy mode for :memory: deserialize
+                buf[18] = 1
+                buf[19] = 1
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            try:
+                conn.deserialize(bytes(buf))
+                conn.execute("PRAGMA query_only=ON;")
+                return conn
+            except BaseException:
+                conn.close()
+                raise
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, check_same_thread=False)
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
 class Station:
     @classmethod
     def create(cls, root, profile=None):
@@ -145,12 +185,12 @@ class Station:
             if expected_id is not None and body["id"] != expected_id:
                 raise ValueError("工作站身份已变化，请核实后通过打开已有工作站重新定位")
             self.registry = PersistentRegistry(body, self.config)
-            with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as src:
-                verify(src, self.registry.identity)
             if inspect_only:
-                self.reader = sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, check_same_thread=False)
-                self.reader.execute("PRAGMA busy_timeout=5000;")
+                self.reader = _open_readonly_db(db)
+                verify(self.reader, self.registry.identity)
                 return
+            with closing(_open_readonly_db(db)) as src:
+                verify(src, self.registry.identity)
             self.relay = Relay(self.registry, user_key, db)
             cli_runner = None
             if cli_allowlist is None:
@@ -248,7 +288,7 @@ class Station:
         if body["version"] != 1:
             raise ValueError("unsupported backup")
         PersistentRegistry(body, None)
-        with closing(sqlite3.connect((folder/"tasks.sqlite").as_uri()+"?mode=ro", uri=True)) as src:
+        with closing(_open_readonly_db(folder / "tasks.sqlite")) as src:
             verify(src, body["id"])
             if src.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise ValueError("invalid backup")
