@@ -16,17 +16,19 @@ import sys
 import tempfile
 from pathlib import Path
 
+from audit import build_audit_report, station_health_check
 from evidence import revalidate_evidence
 from station import Station
 from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "0.6.2"
+SERVER_VERSION = "0.7.0"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",
     "pause_plan", "recover", "dispatch", "set_plan", "delete", "exec", "shell",
+    "compact_ledger", "export_audit", "switch_station",
 })
 
 MAX_LINE_BYTES = 262144
@@ -405,6 +407,12 @@ RESOURCE_DEFS = [
         "description": "Read-only list of built-in multi-agent workflow templates and their required roles.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "synapse://station/health",
+        "name": "Station Health & Backup Self-Check",
+        "description": "Read-only SQLite integrity, evidence verification, and backup health report.",
+        "mimeType": "application/json",
+    },
 ]
 
 RESOURCE_TEMPLATES = [
@@ -412,6 +420,12 @@ RESOURCE_TEMPLATES = [
         "uriTemplate": "synapse://task/{task_id}/brief",
         "name": "Task Handoff Brief",
         "description": "Read-only task snapshot, discussion summary, and live evidence validation.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "synapse://task/{task_id}/audit",
+        "name": "Task Audit Timeline & Evidence Chain",
+        "description": "Read-only chronological audit timeline, child subtasks, and live evidence verification.",
         "mimeType": "application/json",
     },
 ]
@@ -434,6 +448,7 @@ PROMPT_DEFS = [
 ]
 
 _TASK_BRIEF_URI_RE = re.compile(r"^synapse://task/([0-9a-fA-F]{4,32})/brief$")
+_TASK_AUDIT_URI_RE = re.compile(r"^synapse://task/([0-9a-fA-F]{4,32})/audit$")
 
 
 def _read_resource(station_dir: Path, uri: str) -> dict:
@@ -500,17 +515,23 @@ def _read_resource(station_dir: Path, uri: str) -> dict:
         elif uri == "synapse://workflows/catalog":
             wfs = list_workflows()
             payload = {"station_id": st.registry.identity, "count": len(wfs), "workflows": wfs}
+        elif uri == "synapse://station/health":
+            payload = station_health_check(st)
         else:
-            m = _TASK_BRIEF_URI_RE.match(uri)
-            if not m:
+            m_brief = _TASK_BRIEF_URI_RE.match(uri)
+            m_audit = _TASK_AUDIT_URI_RE.match(uri)
+            if m_brief:
+                hit = _resolve_by_id(tasks, m_brief.group(1))
+                ev_check = revalidate_evidence(hit, allowed_roots=[st.root])
+                payload = {
+                    "station_id": st.registry.identity,
+                    "task": hit,
+                    "evidence_check": ev_check,
+                }
+            elif m_audit:
+                payload = build_audit_report(st, task_id=m_audit.group(1))
+            else:
                 raise ValueError(f"unsupported resource URI: {uri}")
-            hit = _resolve_by_id(tasks, m.group(1))
-            ev_check = revalidate_evidence(hit, allowed_roots=[st.root])
-            payload = {
-                "station_id": st.registry.identity,
-                "task": hit,
-                "evidence_check": ev_check,
-            }
     return {
         "contents": [
             {

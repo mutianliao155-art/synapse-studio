@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from adapters import CLI
+from audit import compact_station_ledger, export_audit_bundle, station_health_check
 from scheduler import DagDispatcher
 from station import Station, Agent, PROFILES, write_json, read
 from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
@@ -405,6 +406,22 @@ class Studio:
                 reg,r = s.registry,s.relay
                 if action in ("export","backup"):
                     result["output"] = str(getattr(s,action)())
+                elif action == "health":
+                    return dict(self.state(), health=station_health_check(s))
+                elif action == "audit_export":
+                    res = export_audit_bundle(
+                        s,
+                        fmt=d.get("format", "markdown"),
+                        task_id=d.get("id") or None,
+                        include_archived=bool(d.get("include_archived", True)),
+                    )
+                    return dict(self.state(), output=res["path"], audit_export=res)
+                elif action == "compact":
+                    if self.dag is not None and self.dag.active_parents():
+                        raise ValueError("请先暂停或完成正在自动派工的 DAG 计划，再压缩账本")
+                    if any(w["thread"].is_alive() for w in self._live_workers.values()):
+                        raise ValueError("请等待后台 CLI 进程退出后再压缩账本")
+                    result["compact"] = compact_station_ledger(s, user_key=self.key)
                 elif action == "add":
                     reg.add(Agent(d["name"].strip(),d["adapter"],d["roles"],d["capabilities"]))
                 elif action == "edit":

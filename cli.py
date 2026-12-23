@@ -6,6 +6,7 @@ import re
 import sys
 from pathlib import Path
 
+from audit import build_audit_report, compact_station_ledger, export_audit_bundle, render_audit_markdown, station_health_check
 from evidence import revalidate_evidence
 from relay import CONTINUE, normalized
 from station import Station
@@ -118,6 +119,18 @@ def run_cli(argv=None, env=None):
     p_wf_apply.add_argument("--max-concurrent", type=int, choices=[1, 2, 3, 4], default=None,
                             help="Override max concurrent subtasks (1..4)")
     p_wf_apply.add_argument("--dry-run", action="store_true", help="Preview rendered draft DAG without modifying ledger")
+
+    p_audit = sub.add_parser("audit-export", help="Export chronological audit timeline & evidence chain (read-only unless --save)")
+    p_audit.add_argument("--task", default=None, help="Optional single task ID or prefix (includes child subtasks)")
+    p_audit.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Output format")
+    p_audit.add_argument("--exclude-archived", action="store_true", help="Exclude archived tasks from station-wide export")
+    p_audit.add_argument("--save", action="store_true", help="Save atomically to station/exports/ instead of returning full body")
+
+    p_health = sub.add_parser("health", help="Run read-only station, evidence, and backup integrity self-check")
+    p_health.add_argument("--skip-backups", action="store_true", help="Skip scanning backups/ subdirectories")
+
+    p_compact = sub.add_parser("compact", help="Compact SQLite ledger via checkpoint + VACUUM (requires --confirm)")
+    p_compact.add_argument("--confirm", action="store_true", help="Explicit human confirmation")
 
     args = p.parse_args(argv)
     if args.cmd == "workflow-list":
@@ -274,6 +287,77 @@ def run_cli(argv=None, env=None):
                 plan_sha256=updated.get("plan_sha256"),
                 plan=updated.get("plan"),
                 brief=f"[{updated['id'][:8]}] 已套用模板 {args.template} -> 草案待人工批准 ({len(plan['subtasks'])} 步)",
+            )
+
+    if args.cmd == "health":
+        with Station(root, object(), inspect_only=True) as st:
+            report = station_health_check(st, verify_backups=not args.skip_backups)
+            b = report["backups"]
+            ls = report["ledger_stats"]
+            status_tag = "健康" if report["ok"] else "异常"
+            brief = (
+                f"[{status_tag}] SQLite={'ok' if report['sqlite_integrity'] else 'FAIL'} | "
+                f"任务 {ls['total_tasks']} (归档 {ls['archived_tasks']}) | "
+                f"证据异常 {len(report['broken_evidence_tasks'])} | "
+                f"备份 {b['healthy']}/{b['checked']} 正常"
+            )
+            return dict(report, brief=brief)
+
+    if args.cmd == "audit-export":
+        with Station(root, object(), inspect_only=True) as st:
+            include_archived = not args.exclude_archived
+            if args.save:
+                res = export_audit_bundle(st, fmt=args.format, task_id=args.task, include_archived=include_archived)
+                return dict(
+                    action="audit-export",
+                    saved=True,
+                    station_id=st.registry.identity,
+                    **res,
+                    brief=f"已导出审计报告 ({res['format']}): {res['path']} (sha256:{res['sha256'][:12]})",
+                )
+            report = build_audit_report(st, task_id=args.task, include_archived=include_archived)
+            if args.format == "markdown":
+                md = render_audit_markdown(report)
+                return dict(
+                    action="audit-export",
+                    saved=False,
+                    format="markdown",
+                    station_id=st.registry.identity,
+                    summary=report["summary"],
+                    markdown=md,
+                    brief=md,
+                )
+            return dict(
+                action="audit-export",
+                saved=False,
+                format="json",
+                station_id=st.registry.identity,
+                report=report,
+                brief=f"[audit-json] 任务 {report['summary']['total_tasks']} · 已验产物 {report['summary']['verified_artifacts']} · 证据异常 {report['summary']['evidence_issues']}",
+            )
+
+    if args.cmd == "compact":
+        if not args.confirm:
+            raise PermissionError("explicit --confirm required for ledger compaction")
+        import sqlite3
+        from contextlib import closing
+        key = object()
+        with Station(root, key, skip_reset=True) as st:
+            lock_db = st.root / "data/lock.sqlite"
+            with closing(sqlite3.connect(lock_db, timeout=0)) as lk:
+                try:
+                    lk.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as exc:
+                    raise RuntimeError("station is currently open in another process; run compact from Studio or close it first") from exc
+                try:
+                    res = compact_station_ledger(st, user_key=key)
+                finally:
+                    if lk.in_transaction:
+                        lk.rollback()
+            return dict(
+                action="compact",
+                **res,
+                brief=f"[compact] 任务 {res['task_count']} | {res['before_bytes']}B -> {res['after_bytes']}B (释放 {res['saved_bytes']}B) | integrity={'ok' if res['integrity_ok'] else 'FAIL'}",
             )
 
     key = object()

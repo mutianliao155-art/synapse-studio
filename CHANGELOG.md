@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.0 (2026-12-23)
+
+### Added (Audit Timeline & Evidence-Chain Export, Health/Backup Self-Check & Ledger Compaction)
+- **Audit & maintenance module (`audit.py`)**: Added read-only `build_audit_report()`, `render_audit_markdown()`, atomic `export_audit_bundle()` (Markdown & JSON into `station/exports/`), read-only `station_health_check()` (`PRAGMA integrity_check`, identity binding, path safety, live evidence validation, and zero-write backup directory self-check), and human-confirmed `compact_station_ledger()` (`PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM`, preserving 100% of tasks/evidence and blocking while any task is `authorized`/`running`).
+- **CLI (`cli.py`)**: Added `audit-export` (read-only stdout or atomic `--save` to `exports/`), `health` (strictly zero-write self-check), and `compact --confirm` (non-resetting write check).
+- **MCP Server (`mcp_server.py` `0.7.0`)**: Added read-only resources `synapse://station/health` and `synapse://task/{task_id}/audit`; added `compact_ledger`, `export_audit`, and `switch_station` to `FORBIDDEN_TOOLS`.
+- **Studio API & Minimalist UI (`studio.py`, `studio.js`)**: Added `health`, `audit_export`, and `compact` API actions; added compact「导出审计」in Task Detail,「当前」badge +「健康自检」in 工作站管理, and「审计与账本维护」card in 备份与迁移.
+- **Installer & Tests**: Bundled `audit.py` in `install.py`, added `test_v070.py`, and extended `ui_checks.py` with Chromium E2E checks for health self-check and Markdown audit export.
+
 ## v0.6.2 (2026-12-23)
 
 ### Fixed (Bounded Retry & Zero-Write Guarantee on Sidecar-Free Snapshot Drift)

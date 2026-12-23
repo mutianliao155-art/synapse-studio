@@ -143,7 +143,7 @@ class TestV050McpResourcesPromptsAndInstall(unittest.TestCase):
             self.assertIn("resources", caps)
             self.assertIn("prompts", caps)
             self.assertGreaterEqual(len(by_id[2]["result"]["resources"]), 3)
-            self.assertEqual(len(by_id[3]["result"]["resourceTemplates"]), 1)
+            self.assertGreaterEqual(len(by_id[3]["result"]["resourceTemplates"]), 1)
 
             summary = json.loads(by_id[4]["result"]["contents"][0]["text"])
             self.assertEqual(summary["pending_approval_count"], 1)

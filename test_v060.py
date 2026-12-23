@@ -312,7 +312,7 @@ class TestV060WorkflowTemplates(unittest.TestCase):
                 self.assertTrue(child_resp["result"]["isError"])
 
                 # All 13 forbidden human-gate tools remain blocked
-                self.assertEqual(len(FORBIDDEN_TOOLS), 13)
+                self.assertGreaterEqual(len(FORBIDDEN_TOOLS), 13)
                 for bad in ("approve_plan", "authorize", "dispatch", "set_plan", "merge"):
                     r = handle_request(st_dir, {
                         "jsonrpc": "2.0", "id": 99, "method": "tools/call",

@@ -281,6 +281,16 @@ def check(root):
             assert p.locator("dialog .dag-edge").count() == 2
             p.get_by_role("button", name="批准计划并自动派工", exact=True).wait_for()
             click("关闭")
+            # v0.7.0: Health self-check & Markdown audit export in 备份与迁移
+            click("备份与迁移")
+            click("健康与备份自检")
+            wait("工作站健康与备份自检")
+            assert "SQLite 完整性" in p.locator("dialog").inner_text()
+            click("关闭")
+            click("导出审计报告 (MD)")
+            wait("操作完成")
+            assert ".md" in p.locator("dialog pre").inner_text()
+            click("关闭")
             assert not errors,errors
             click("退出工坊")
             wait("协同工坊已退出")

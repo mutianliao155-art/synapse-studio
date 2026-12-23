@@ -128,7 +128,20 @@ async function api(action,data={}){
  modal.close()
  if(['open','recent','create','restore','demo'].includes(action))page=0
  render()
- if(r.output)show('操作完成','<p>已保存到</p><pre>'+esc(r.output)+'</pre>')
+ if(r.health){
+  const h=r.health,b=h.backups||{},ls=h.ledger_stats||{}
+  const body='<p><b>'+(h.ok?'✅ 工作站健康':'⚠️ 发现异常')+'</b></p>'
+   +'<p>SQLite 完整性：<code>'+(h.sqlite_integrity?'ok':'FAIL')+'</code> · 身份绑定：<code>'+(h.identity_match?'ok':'FAIL')+'</code> · 路径安全：<code>'+(h.paths_safe?'ok':'FAIL')+'</code></p>'
+   +'<p>账本统计：共 '+esc(ls.total_tasks)+' 个任务（活跃 '+esc(ls.active_tasks)+' / 已完成 '+esc(ls.merged_tasks)+' / 已归档 '+esc(ls.archived_tasks)+'），主库 '+esc(ls.db_bytes)+' B</p>'
+   +'<p>备份自检：正常 '+esc(b.healthy)+' / 已检 '+esc(b.checked)+'（总计 '+esc(b.total)+'）</p>'
+   +(h.issues&&h.issues.length?'<h3>异常明细</h3>'+h.issues.map(x=>'<p><code>'+esc(x)+'</code></p>').join(''):'<p>未发现损坏证据或异常备份。</p>')
+  show('工作站健康与备份自检',body)
+ }
+ else if(r.compact){
+  const c=r.compact
+  show('账本压缩完成','<p><b>'+(c.integrity_ok?'✅ 压缩并校验通过':'⚠️ 校验异常')+'</b></p><p>任务保留：'+esc(c.task_count)+' 项（零删除）</p><p>主库体积：'+esc(c.before_bytes)+' B → '+esc(c.after_bytes)+' B（释放 '+esc(c.saved_bytes)+' B）</p>')
+ }
+ else if(r.output)show('操作完成','<p>已保存到</p><pre>'+esc(r.output)+'</pre>'+(r.audit_export?'<p><small>格式：'+esc(r.audit_export.format)+' · sha256:'+esc(r.audit_export.sha256.slice(0,16))+' · '+esc(r.audit_export.bytes)+' B</small></p>':''))
  else if(r.candidates)show('请选择原任务',r.candidates.map(t=>btn(t.project+' · '+t.title+' · '+t.id.slice(0,8),'detail',t.id)).join('')||'未找到原任务，未创建新单。')
  else if(r.selected)detail(r.selected,r.receipt)
  else if(['edit','remove','add'].includes(action))message('成员配置已保存')
@@ -136,7 +149,7 @@ async function api(action,data={}){
  finally{busy=false;scheduleSseCatchup()}
 }
 function stations(recentOnly=false){
- return (recentOnly?'':'<div class="row space">'+primary('新建工作站','create')+btn('打开已有工作站','open')+btn('体验模式','demo')+'</div>')+card('<h2>最近使用</h2>'+ (s.recent.map(p=>'<div class="person"><div><b>'+esc(base(p))+'</b><small>'+esc(p)+'</small></div>'+btn('打开','recent',p)+'</div>').join('')||'<p>暂无记录。可新建工作站，或打开已有的独立站点目录。</p>'))
+ return (recentOnly?'':'<div class="row space">'+primary('新建工作站','create')+btn('打开已有工作站','open')+btn('体验模式','demo')+'</div>')+card('<h2>最近使用</h2>'+ (s.recent.map(p=>'<div class="person"><div><b>'+esc(base(p))+'</b><small>'+esc(p)+'</small></div>'+(s.root&&p===s.root?'<em>当前</em>':btn('打开','recent',p))+'</div>').join('')||'<p>暂无记录。可新建工作站，或打开已有的独立站点目录。</p>'))
 }
 function person(a,edit){
  return '<div class="person"><span class="avatar">'+esc(Array.from(a.name)[0])+'</span><div><b>'+esc(a.name)+'</b><small>'+esc(a.roles.join(' · '))+' / '+esc(a.adapter)+'</small></div>'+tag(a.state)+(edit?btn('编辑','edit',a.name,'link'):'')+'</div>'
@@ -155,8 +168,8 @@ function render(){
  if(page===1)html+=card('<div class="row space"><input id="search" placeholder="搜索任务、项目、协调者或编号"><select id="filter"><option value="">全部状态</option>'+options(Object.keys(states).slice(0,6))+'</select>'+(onlyAttention?btn('仅看待拍板 ×','toggle_attention','','link'):'')+(archivedCount?btn((showArchived?'隐藏':'显示')+'已归档 ('+archivedCount+')','toggle_archived','','link'):'')+'</div><div id="list">'+tasks(visibleTs)+'</div>')
  if(page===2)html+='<div class="grid">'+as.map(a=>card(person(a,true)+'<p>'+esc(a.capabilities.join(' · ')||'未设置能力')+'</p>')).join('')+'</div>'
  if(page===3)html+=card(ts.filter(t=>t.checkpoints.length+t.coordinator_history.length).map(t=>tasks([t])+historyOf(t)).join('')||'还没有交接或进度记录。')
- if(page===4)html+=card('<h2>当前工作站</h2>'+esc(s.root)+'<small>'+s.identity+'</small>')+stations()
- if(page===5)html+='<div class="grid">'+card('<h2>成员配置</h2><p>只导出成员、状态与能力，不含任务。新建工作站时可导入。</p>'+btn('导出配置','export'))+card('<h2>任务快照</h2><p>包含成员和任务账本，不含交付文件。仅恢复到新目录。</p><div class="row">'+primary('创建备份','backup')+btn('恢复备份','restore')+'</div>')+'</div>'+card('当前目录　'+esc(s.root)+(s.demo?'　体验数据及备份会在退出后删除。':''))
+ if(page===4)html+=card('<div class="row between"><div><h2>当前工作站</h2>'+esc(s.root)+'<small>'+s.identity+'</small></div>'+btn('健康自检','health')+'</div>')+stations()
+ if(page===5)html+='<div class="grid">'+card('<h2>成员配置</h2><p>只导出成员、状态与能力，不含任务。新建工作站时可导入。</p>'+btn('导出配置','export'))+card('<h2>任务快照</h2><p>包含成员和任务账本，不含交付文件。仅恢复到新目录。</p><div class="row">'+primary('创建备份','backup')+btn('恢复备份','restore')+'</div>')+card('<h2>审计与账本维护</h2><p>导出完整审批时间线与产物 SHA-256 证据链，或执行只读健康自检与人工压缩。</p><div class="row">'+btn('导出审计报告 (MD)','audit_export_md')+btn('导出审计数据 (JSON)','audit_export_json')+btn('健康与备份自检','health')+btn('压缩账本','compact')+'</div>')+'</div>'+card('当前目录　'+esc(s.root)+(s.demo?'　体验数据及备份会在退出后删除。':''))
  main.innerHTML=html
  syncPoll()
 }
@@ -278,6 +291,7 @@ function detail(id,receipt){
  if(st==='merged')body+=btn(t.archived?'取消归档':'归档任务',t.archived?'unarchive':'archive',id)
  if(st!=='merged'&&!t.parent_id&&['none','draft','converged'].includes(t.plan_status||'none')&&active().length&&Array.isArray(s.workflows)&&s.workflows.length)body+=btn('套用协同模板','apply_workflow',id)
  if(st!=='merged'&&(!valid||['pending','paused','authorized'].includes(st)))body+=btn(valid?'交接协调者':'恢复任务',valid?'handoff':'recover',id)
+ body+=btn('导出审计','audit_export_task',id)
  show(t.title,body+'</div>'+evidenceOf(t)+discussionOf(t)+planOf(t)+'<h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
  openDetailId=id
 }
@@ -366,7 +380,11 @@ document.addEventListener('click',e=>{
  if(op==='abort_plan'&&!confirm('确认中止此拆单计划？运行中的子任务将被终止。'))return
  return api(op,{id:v})
  }
- const prompts={review:'确认沿用已有成果并提交人工复核？不会重新派发。',remove:'确认移除此成员？该名称将保留为退役身份。',authorize:'确认授权当前协调者处理此任务？',dispatch:'确认派发？文件适配器将写入本地交付目录。',merge:'确认验收完成？仅更新本地账本，不执行 Git 合并。',quit:'确认关闭独立工坊服务？'}
+ if(op==='health')return api('health')
+ if(op==='audit_export_md')return api('audit_export',{format:'markdown'})
+ if(op==='audit_export_json')return api('audit_export',{format:'json'})
+ if(op==='audit_export_task')return api('audit_export',{format:'markdown',id:v})
+ const prompts={review:'确认沿用已有成果并提交人工复核？不会重新派发。',remove:'确认移除此成员？该名称将保留为退役身份。',authorize:'确认授权当前协调者处理此任务？',dispatch:'确认派发？文件适配器将写入本地交付目录。',merge:'确认验收完成？仅更新本地账本，不执行 Git 合并。',compact:'确认压缩账本？将执行 SQLite checkpoint 与 VACUUM，保留全部任务与证据链。',quit:'确认关闭独立工坊服务？'}
  if(prompts[op]&&!confirm(prompts[op]))return
  api(op,op==='remove'?{name:v}:{id:v})
 })
