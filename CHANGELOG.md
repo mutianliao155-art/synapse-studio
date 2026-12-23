@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.0 (2026-12-23)
+
+### Added (Reusable Multi-Agent Workflow Templates)
+- **Built-in workflow template engine (`workflows.py`)**: Added three reusable multi-agent workflow templates (`dev-review-signoff`, `parallel-audit`, `roundtable-plan`) with strict role mapping, active-member validation, surrogate/control-character sanitization, and canonical `validate_plan()` enforcement. Templates render strictly into **draft DAG plans** and never auto-approve, authorize, or dispatch tasks.
+- **CLI workflow commands (`cli.py`)**: Added read-only `workflow-list` and `workflow-apply <task_id> --template <id> --role ROLE=AGENT ... [--goal ...] [--max-concurrent N] [--dry-run]`.
+- **Minimalist Studio UI & API (`studio.py`, `studio.js`)**: Exposed `workflows` in `Studio.state()`, added `POST /api` action `apply_workflow` (optimistic version lock + SSE broadcast), and added a compact「套用协同模板」entry inside unlocked task details that feeds directly into the existing inline SVG DAG preview and human「批准计划并自动派工」gate.
+- **MCP Server (`mcp_server.py` `0.6.0`)**: Added read-only resource `synapse://workflows/catalog` and draft-only tool `apply_workflow_template` (strict schema & surrogate validation, locked-plan protection; all 13 forbidden human-gate tools remain blocked).
+- **Installer & Tests**: Added `workflows.py` to `install.py`, added `test_v060.py`, and extended `ui_checks.py` with real Chromium workflow template E2E verification.
+
 ## v0.5.2 (2026-12-23)
 
 ### Fixed (Idle Client SSE Disconnect Detection)

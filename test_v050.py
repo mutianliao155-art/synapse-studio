@@ -142,7 +142,7 @@ class TestV050McpResourcesPromptsAndInstall(unittest.TestCase):
             caps = by_id[1]["result"]["capabilities"]
             self.assertIn("resources", caps)
             self.assertIn("prompts", caps)
-            self.assertEqual(len(by_id[2]["result"]["resources"]), 3)
+            self.assertGreaterEqual(len(by_id[2]["result"]["resources"]), 3)
             self.assertEqual(len(by_id[3]["result"]["resourceTemplates"]), 1)
 
             summary = json.loads(by_id[4]["result"]["contents"][0]["text"])

@@ -276,6 +276,7 @@ function detail(id,receipt){
  if(st==='awaiting_user')body+=primary('人工确认完成','merge',id)+btn('严格核验完成','merge_strict',id)
  }
  if(st==='merged')body+=btn(t.archived?'取消归档':'归档任务',t.archived?'unarchive':'archive',id)
+ if(st!=='merged'&&!t.parent_id&&['none','draft','converged'].includes(t.plan_status||'none')&&active().length&&Array.isArray(s.workflows)&&s.workflows.length)body+=btn('套用协同模板','apply_workflow',id)
  if(st!=='merged'&&(!valid||['pending','paused','authorized'].includes(st)))body+=btn(valid?'交接协调者':'恢复任务',valid?'handoff':'recover',id)
  show(t.title,body+'</div>'+evidenceOf(t)+discussionOf(t)+planOf(t)+'<h3 class="space">协作记录</h3>'+(historyOf(t)||'暂无记录'))
  openDetailId=id
@@ -342,6 +343,19 @@ document.addEventListener('click',e=>{
  const hint=hasEv?'<p>检测到已校验产物或测试通过回执，将现场复核文件 sha256 后确认完成。</p>':'<p>当前未检测到结构化产物或通过的测试回执；严格模式必须填写人工豁免理由（将记入账本审计）。</p>'
  return form('严格核验完成','merge',hint+'<input type="hidden" name="require_evidence" value="1">'+field('人工豁免理由'+(hasEv?'（可选）':'（必填）'),'override_reason','',hasEv?'':'required'),'确认完成',v)
  }
+ if(op==='apply_workflow'){
+ const t=s.tasks.find(x=>x.id===v),wfs=Array.isArray(s.workflows)?s.workflows:[],members=active()
+ if(!wfs.length||!members.length){modal.querySelector('.error').textContent='暂无可用协同模板或活跃成员';return}
+ const rolesHtml=id=>{
+  const wf=wfs.find(w=>w.id===id)||wfs[0]
+  return '<p><small>'+esc(wf.summary)+'</small></p>'+wf.roles.map((r,idx)=>select(esc(r.label)+'（'+esc(r.key)+'）','role_'+esc(r.key),members,members[idx%members.length])).join('')
+ }
+ const tplSel='<label>协同模板<select name="template">'+wfs.map(w=>'<option value="'+esc(w.id)+'">'+esc(w.title+' ('+w.id+')')+'</option>').join('')+'</select></label>'
+ form('套用协同模板','apply_workflow',tplSel+'<div id="wf-roles">'+rolesHtml(wfs[0].id)+'</div>'+field('目标说明（留空沿用任务标题）','goal',t?.title||'','')+'<p>仅生成草案 DAG 计划，仍须人工点击「批准计划」才会派工。</p>','生成草案 DAG',v)
+ const sel=modal.querySelector('select[name="template"]')
+ if(sel)sel.addEventListener('change',()=>{const box=modal.querySelector('#wf-roles');if(box)box.innerHTML=rolesHtml(sel.value)})
+ return
+ }
  if(op==='pause'||op==='deliver'){const isAsync=op==='pause'&&(s.async_tasks||[]).includes(v);return form(b.textContent,op,(isAsync?'<p>暂停将放弃后台 CLI 的本次回执，外部进程可能继续运行至超时。</p>':'')+field('已完成工作','done')+(op==='pause'?field('当前进度（0–99）','progress',s.tasks.find(t=>t.id===v).progress,'type="number" min="0" max="99" required')+field('下一步','next_step'):''),'确认',v)}
  if(op==='approve_plan'){
  const t=s.tasks.find(x=>x.id===v)
@@ -361,6 +375,11 @@ modal.addEventListener('submit',e=>{
  const op=e.target.dataset.action,d=Object.fromEntries(new FormData(e.target))
  for(const k of ['roles','capabilities'])if(k in d)d[k]=d[k].split(/[,，]/).map(x=>x.trim()).filter(Boolean)
  if(op==='collect'){if(d.result&&d.result.trim())d.result=d.result.trim();else delete d.result}
+ if(op==='apply_workflow'){
+  const rm={}
+  for(const k of Object.keys(d))if(k.startsWith('role_')){rm[k.slice(5)]=d[k];delete d[k]}
+  d.role_map=rm
+ }
  if(op==='merge'&&d.require_evidence)d.require_evidence=true
  if(op==='pause'||op==='deliver')d.progress=Number(d.progress??100)
  api(op,d)

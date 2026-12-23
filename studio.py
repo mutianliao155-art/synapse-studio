@@ -17,6 +17,7 @@ from uuid import uuid4
 from adapters import CLI
 from scheduler import DagDispatcher
 from station import Station, Agent, PROFILES, write_json, read
+from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
 
 HERE = Path(__file__).resolve().parent
 
@@ -266,7 +267,8 @@ class Studio:
     def state(self):
         with self._lock:
             data = dict(warning=self.warning, version=self.version, recent=self.recent, home=str(self.home),
-                        demo=bool(self.tmp), profiles=["minimal","personal","office"])
+                        demo=bool(self.tmp), profiles=["minimal","personal","office"],
+                        workflows=list_workflows())
             if self.s:
                 s = self.s
                 tasks = [json.loads(row[0]) for row in s.relay.db.execute(
@@ -458,6 +460,18 @@ class Studio:
                         r.append_discussion(i, entry)
                     elif action == "set_plan":
                         r.set_plan(i, d["plan"])
+                    elif action == "apply_workflow":
+                        assert_workflow_target_eligible(task)
+                        raw_goal = d.get("goal")
+                        goal = task["title"] if (raw_goal is None or (isinstance(raw_goal, str) and not raw_goal.strip())) else raw_goal
+                        plan = render_workflow_plan(
+                            d.get("template"),
+                            goal=goal,
+                            role_map=d.get("role_map"),
+                            active_members=set(reg.candidates()),
+                            max_concurrent=d.get("max_concurrent"),
+                        )
+                        r.set_plan(i, plan)
                     elif action == "approve_plan":
                         _, subs = r.approve_plan(
                             i, user_key=self.key, expected_sha256=d.get("expected_sha256")

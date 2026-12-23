@@ -122,6 +122,10 @@ class Relay:
                 t = self.resume(resume_id=task_id)
                 if "id" not in t:
                     raise KeyError(task_id)
+                if t.get("parent_id"):
+                    raise ValueError("cannot set plan on a child subtask")
+                if t.get("state") == "merged" or t.get("archived"):
+                    raise ValueError("cannot set plan on a merged or archived task")
                 if t.get("plan_status", "none") in ("approved", "paused", "completed", "aborted") or self._get_subtasks_locked(task_id):
                     raise ValueError("cannot overwrite plan after approval or subtask materialization")
                 t["plan"] = norm

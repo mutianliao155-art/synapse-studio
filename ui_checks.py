@@ -267,6 +267,20 @@ def check(root):
             }""", sse_title)
             assert push_res.get("selected"), push_res
             p.locator(".task", has_text=sse_title).first.wait_for(timeout=3500)
+            # v0.6.0: Apply reusable workflow template -> draft DAG rendered, awaits human approval
+            p.locator(".task", has_text=sse_title).first.click()
+            click("套用协同模板")
+            p.select_option("dialog [name=template]", "parallel-audit")
+            p.locator('dialog [name="role_security"]').wait_for()
+            wf_res = submit()
+            wf_task = next(t for t in wf_res["tasks"] if t["id"] == push_res["selected"])
+            assert wf_task["plan_status"] == "draft", wf_task
+            assert len(wf_task["plan"]["subtasks"]) == 3
+            p.locator("dialog .dag-svg").wait_for()
+            assert p.locator("dialog .dag-node").count() == 3
+            assert p.locator("dialog .dag-edge").count() == 2
+            p.get_by_role("button", name="批准计划并自动派工", exact=True).wait_for()
+            click("关闭")
             assert not errors,errors
             click("退出工坊")
             wait("协同工坊已退出")

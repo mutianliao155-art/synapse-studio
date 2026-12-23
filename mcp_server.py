@@ -18,10 +18,11 @@ from pathlib import Path
 
 from evidence import revalidate_evidence
 from station import Station
+from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "0.5.2"
+SERVER_VERSION = "0.6.0"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",
@@ -121,6 +122,26 @@ TOOL_DEFS = [
                 "test_receipt": {"type": "object"},
             },
             "required": ["task_id", "actor", "dispatch_id", "outcome", "progress", "done"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "apply_workflow_template",
+        "description": (
+            "Apply a built-in multi-agent workflow template (e.g. dev-review-signoff, parallel-audit, roundtable-plan) "
+            "to an existing task as a DRAFT DAG plan. NEVER approves, authorizes, or dispatches tasks; "
+            "refuses to overwrite locked or materialized plans."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Full task ID or unambiguous hex prefix."},
+                "template": {"type": "string", "description": "Built-in workflow template ID."},
+                "role_map": {"type": "object", "description": "Mapping of template role keys to active agent names."},
+                "goal": {"type": "string", "description": "Optional goal text (defaults to task title)."},
+                "max_concurrent": {"type": "integer", "minimum": 1, "maximum": 4},
+            },
+            "required": ["task_id", "template", "role_map"],
             "additionalProperties": False,
         },
     },
@@ -292,6 +313,29 @@ def _call_tool(station_dir: Path, name: str, arguments: dict) -> dict:
                 "discussion_count": len(updated.get("discussion") or []),
             }
 
+        if name == "apply_workflow_template":
+            tasks = _load_tasks(st.relay.db)
+            hit = _resolve_by_id(tasks, arguments["task_id"])
+            assert_workflow_target_eligible(hit)
+            raw_goal = arguments.get("goal")
+            goal = hit["title"] if (raw_goal is None or (isinstance(raw_goal, str) and not raw_goal.strip())) else raw_goal
+            plan = render_workflow_plan(
+                arguments["template"],
+                goal=goal,
+                role_map=arguments["role_map"],
+                active_members=set(st.registry.candidates()),
+                max_concurrent=arguments.get("max_concurrent"),
+            )
+            updated = st.relay.set_plan(hit["id"], plan)
+            return {
+                "ok": True,
+                "task_id": updated["id"],
+                "template": arguments["template"],
+                "plan_status": updated.get("plan_status", "draft"),
+                "plan_sha256": updated.get("plan_sha256"),
+                "subtask_count": len(plan["subtasks"]),
+            }
+
         # submit_receipt: strict active dispatch_id + actor check, never auto-merges
         task_id = arguments["task_id"]
         actor = arguments["actor"]
@@ -353,6 +397,12 @@ RESOURCE_DEFS = [
         "uri": "synapse://tasks/active",
         "name": "Active Tasks",
         "description": "Read-only list of non-archived, non-merged tasks in the station.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "synapse://workflows/catalog",
+        "name": "Workflow Templates Catalog",
+        "description": "Read-only list of built-in multi-agent workflow templates and their required roles.",
         "mimeType": "application/json",
     },
 ]
@@ -447,6 +497,9 @@ def _read_resource(station_dir: Path, uri: str) -> dict:
             ]
             hits = all_hits[:MAX_TASK_LIST]
             payload = {"station_id": st.registry.identity, "count": len(hits), "total": len(all_hits), "tasks": hits}
+        elif uri == "synapse://workflows/catalog":
+            wfs = list_workflows()
+            payload = {"station_id": st.registry.identity, "count": len(wfs), "workflows": wfs}
         else:
             m = _TASK_BRIEF_URI_RE.match(uri)
             if not m:

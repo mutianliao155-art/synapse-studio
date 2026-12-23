@@ -9,6 +9,7 @@ from pathlib import Path
 from evidence import revalidate_evidence
 from relay import CONTINUE, normalized
 from station import Station
+from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
 
 
 def _load_tasks(reader):
@@ -107,7 +108,25 @@ def run_cli(argv=None, env=None):
     p_mcp_install.add_argument("--config-path", default=None, help="Target JSON config file path")
     p_mcp_install.add_argument("--apply", action="store_true", help="Write changes (default is dry-run preview)")
 
+    sub.add_parser("workflow-list", help="List built-in multi-agent workflow templates (read-only)")
+    p_wf_apply = sub.add_parser("workflow-apply", help="Apply a workflow template to a task as a draft DAG plan")
+    p_wf_apply.add_argument("task_id")
+    p_wf_apply.add_argument("--template", required=True, help="Workflow template ID")
+    p_wf_apply.add_argument("--role", action="append", default=[], metavar="ROLE=AGENT",
+                            help="Map a template role to an active agent (repeatable)")
+    p_wf_apply.add_argument("--goal", default=None, help="Optional goal text (defaults to task title)")
+    p_wf_apply.add_argument("--max-concurrent", type=int, choices=[1, 2, 3, 4], default=None,
+                            help="Override max concurrent subtasks (1..4)")
+    p_wf_apply.add_argument("--dry-run", action="store_true", help="Preview rendered draft DAG without modifying ledger")
+
     args = p.parse_args(argv)
+    if args.cmd == "workflow-list":
+        wfs = list_workflows()
+        lines = [
+            f"{w['id']} — {w['title']} (角色: {', '.join(r['key'] for r in w['roles'])})"
+            for w in wfs
+        ]
+        return {"workflows": wfs, "brief": "\n".join(lines)}
     if args.cmd == "mcp-config":
         from mcp_server import build_mcp_config
         return build_mcp_config(args.station or "")
@@ -194,6 +213,67 @@ def run_cli(argv=None, env=None):
                 station_id=st.registry.identity,
                 state="needs_clarification" if hits else "not_found",
                 candidates=[{k: t[k] for k in ("id", "project", "title", "coordinator", "state", "progress")} for t in hits],
+            )
+
+    if args.cmd == "workflow-apply":
+        role_map = {}
+        for item in args.role or []:
+            if "=" not in item:
+                raise ValueError(f"invalid --role format (expected ROLE=AGENT): {item!r}")
+            rk, av = item.split("=", 1)
+            rk = rk.strip()
+            av = av.strip()
+            if not rk or not av:
+                raise ValueError(f"invalid --role entry: {item!r}")
+            if rk in role_map:
+                raise ValueError(f"duplicate --role key: {rk!r}")
+            role_map[rk] = av
+        if args.dry_run:
+            with Station(root, object(), inspect_only=True) as st:
+                tasks = _load_tasks(st.reader)
+                hit = _resolve_by_id(tasks, args.task_id)
+                assert_workflow_target_eligible(hit)
+                goal = args.goal if (isinstance(args.goal, str) and args.goal.strip()) else hit["title"]
+                plan = render_workflow_plan(
+                    args.template,
+                    goal=goal,
+                    role_map=role_map,
+                    active_members=set(st.registry.candidates()),
+                    max_concurrent=args.max_concurrent,
+                )
+                return dict(
+                    action="workflow-apply",
+                    dry_run=True,
+                    station_id=st.registry.identity,
+                    task_id=hit["id"],
+                    template=args.template,
+                    plan=plan,
+                    brief=f"[dry-run] {args.template} -> {hit['id'][:8]} ({len(plan['subtasks'])} subtasks)",
+                )
+        key = object()
+        with Station(root, key) as st:
+            tasks = _load_tasks(st.relay.db)
+            hit = _resolve_by_id(tasks, args.task_id)
+            assert_workflow_target_eligible(hit)
+            goal = args.goal if (isinstance(args.goal, str) and args.goal.strip()) else hit["title"]
+            plan = render_workflow_plan(
+                args.template,
+                goal=goal,
+                role_map=role_map,
+                active_members=set(st.registry.candidates()),
+                max_concurrent=args.max_concurrent,
+            )
+            updated = st.relay.set_plan(hit["id"], plan)
+            return dict(
+                action="workflow-apply",
+                dry_run=False,
+                station_id=st.registry.identity,
+                task_id=updated["id"],
+                template=args.template,
+                plan_status=updated.get("plan_status"),
+                plan_sha256=updated.get("plan_sha256"),
+                plan=updated.get("plan"),
+                brief=f"[{updated['id'][:8]}] 已套用模板 {args.template} -> 草案待人工批准 ({len(plan['subtasks'])} 步)",
             )
 
     key = object()
