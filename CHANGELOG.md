@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.4
+
+- **Fixed P1 in-place leaf reparse via shared write handle (`worktree.py`)**: Tightened `_pin_dir_no_delete` share mode from `FILE_SHARE_READ | FILE_SHARE_WRITE` to `FILE_SHARE_READ` only (disallowing both concurrent write and delete/rename handles while `git worktree add` runs).
+- **Tests (`test_v120.py`)**: Added `test_v124_dot_no_shared_write_regression` verifying a concurrent `GENERIC_WRITE` handle on the pinned empty leaf fails with `WinError 32` while real `git worktree add` succeeds.
+
 ## v1.2.3
 
 - **Fixed final P1-1 leaf-directory TOCTOU junction swap (`worktree.py`)**: Inside the pinned `worktree_root` and `wt_path.parent` handles, `create_subtask_worktree` now exclusively pre-creates the empty leaf directory (`wt_path.mkdir(exist_ok=False)`) and pins `wt_path` itself with `_pin_dir_no_delete` across `git worktree add` (cleaning up the empty leaf if `git worktree add` fails).

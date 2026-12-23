@@ -1,10 +1,10 @@
-"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.3).
+"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.4).
 
 All git invocations use `subprocess.run(..., shell=False)` with explicit argv lists.
 Worktree roots and every existing ancestor component are checked for symlinks and
 Windows reparse points (junctions), and on Windows directory handles (root, parent,
-and exclusively pre-created leaf) are pinned without FILE_SHARE_DELETE across
-`git worktree add` to block TOCTOU swaps.
+and exclusively pre-created leaf) are pinned with FILE_SHARE_READ only (no shared
+write or delete) across `git worktree add` to block TOCTOU and in-place reparse swaps.
 """
 from __future__ import annotations
 
@@ -99,7 +99,7 @@ def _pin_dir_no_delete(path: Path, label: str = "directory") -> Iterator[None]:
     handle = k32.CreateFileW(
         str(path),
         GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ,
         None,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,

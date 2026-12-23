@@ -397,6 +397,67 @@ class TestWorktreeV120(unittest.TestCase):
                 worktree.create_subtask_worktree(repo, "tbadref", "s1", base_ref="nonexistent_ref_xyz")
             self.assertFalse((repo / ".synapse-worktrees" / "tbadref" / "s1").exists())
 
+    def test_v124_dot_no_shared_write_regression(self):
+        import ctypes
+        from ctypes import wintypes
+        import os
+        from unittest import mock
+
+        if os.name != "nt":
+            self.skipTest("Windows FILE_SHARE_READ enforcement test")
+
+        with TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            repo = root_tmp / "repo"
+            _init_repo(repo)
+
+            GENERIC_WRITE = 0x40000000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            FILE_SHARE_DELETE = 0x00000004
+            OPEN_EXISTING = 3
+            FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+            FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            real_run_git = worktree._run_git
+            probe = {"attempted": False, "write_handle_blocked": False, "last_error": 0}
+
+            def race_write_handle(args, cwd, **kwargs):
+                if not probe["attempted"] and args[:2] == ["worktree", "add"]:
+                    probe["attempted"] = True
+                    leaf = repo / ".synapse-worktrees" / "tnowr" / "s1"
+                    h = k32.CreateFileW(
+                        str(leaf),
+                        GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        None,
+                    )
+                    if not h or h == INVALID_HANDLE_VALUE:
+                        probe["last_error"] = ctypes.get_last_error()
+                        probe["write_handle_blocked"] = probe["last_error"] == 32
+                    else:
+                        k32.CloseHandle(h)
+                return real_run_git(args, cwd, **kwargs)
+
+            with mock.patch.object(worktree, "_run_git", side_effect=race_write_handle):
+                created = worktree.create_subtask_worktree(repo, "tnowr", "s1")
+            self.assertTrue(probe["attempted"])
+            self.assertTrue(probe["write_handle_blocked"], f"expected WinError 32, got {probe['last_error']}")
+            self.assertEqual(created["status"], "created")
+            worktree.remove_subtask_worktree(repo, "tnowr", "s1", force=True, delete_branch=True)
+
 
 if __name__ == "__main__":
     unittest.main()
