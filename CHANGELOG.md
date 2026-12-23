@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.1
+
+- **Fixed P1 reparse-point / junction escape across worktree root and ancestors (`worktree.py`)**: Added `_is_reparse_or_symlink` and `_assert_no_reparse_chain` (`os.lstat` + Windows `FILE_ATTRIBUTE_REPARSE_POINT = 0x0400` + `stat.S_ISLNK`) validating default root, explicit root, and every existing ancestor component before creating, resolving, or removing worktrees.
+- **Fixed P1 worktree directory collision & foreign branch/file deletion (`worktree.py`)**: Switched layout to collision-free nested `root / task_id / subtask_id`; `remove_subtask_worktree` now checks `list_worktrees(repo_root)` and refuses unregistered directories or mismatched branch bindings even with `force=True`.
+- **Fixed P1 dirty-check bypass (`worktree.py`)**: `_is_dirty` now ignores only exact `{"?? .synapse-worktrees", "?? .synapse-worktrees/"}` rather than prefix-matching files like `.synapse-worktrees-untracked.txt`.
+- **Fixed P1 pre-existing merge/rebase/cherry-pick/revert abort (`worktree.py`)**: Added `_has_in_progress_op` checking `MERGE_HEAD`/`REBASE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD` before merging (failing closed), and only invokes `git merge --abort` if *this* call entered `MERGE_HEAD`.
+- **Fixed P2 post-merge cleanup masking merged result (`worktree.py`)**: Wrapped post-merge cleanup in `try/except`, preserving `status: "merged"`, `merge_commit`, `cleaned_up: False`, and `cleanup_error`.
+- **Fixed P2 `target_branch` tag / detached HEAD guard (`worktree.py`)**: Verifies `_branch_exists(repo_root, dest_branch)` (`refs/heads/<dest_branch>`) before checkout and confirms `_current_branch(repo_root) == dest_branch` after checkout.
+- **Tests (`test_v120.py`)**: Added `test_v121_dot_p1_p2_regressions` covering all 6 Dot audit findings.
+
 ## v1.2.0
 
 - **Opt-in Git Worktree isolation (`worktree.py`, `cli.py`)**: Added stdlib-only `worktree.py` providing isolated Git worktrees per DAG subtask (`synapse/<task_id>/<subtask_id>` under `.synapse-worktrees/` with automatic local `.git/info/exclude` registration so tracked `.gitignore` stays untouched). All `git` calls run with `shell=False` and strict identifier/path-root validation.

@@ -1,6 +1,6 @@
 # Synapse Studio v1.x Public Contracts
 
-This document freezes the public interfaces of **Synapse Studio `v1.x`** (current release: `v1.2.0`). Within the `1.x` release line, breaking changes to these contracts are prohibited; additive fields/endpoints remain backward-compatible.
+This document freezes the public interfaces of **Synapse Studio `v1.x`** (current release: `v1.2.1`). Within the `1.x` release line, breaking changes to these contracts are prohibited; additive fields/endpoints remain backward-compatible.
 
 ## 1. Storage & Ledger Contract (`config/station.json` + SQLite)
 
@@ -32,7 +32,7 @@ This document freezes the public interfaces of **Synapse Studio `v1.x`** (curren
 
 ## 3. MCP Server Contract (`mcp_server.py`)
 
-- **Transport & Protocol**: Stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`, `serverInfo: {"name": "synapse-studio", "version": "1.2.0"}`.
+- **Transport & Protocol**: Stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`, `serverInfo: {"name": "synapse-studio", "version": "1.2.1"}`.
 - **Exposed Tools (7)**:
   - Read: `list_tasks`, `get_task`, `get_discussion`, `get_subtasks`
   - Draft/Receipt writes (behind human gates): `append_discussion`, `submit_receipt`, `apply_workflow_template`

@@ -163,6 +163,105 @@ class TestWorktreeV120(unittest.TestCase):
             self.assertEqual(rm["status"], "removed")
             self.assertTrue(json.dumps(rm))
 
+    def test_v121_dot_p1_p2_regressions(self):
+        import os
+        with TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            repo = root_tmp / "repo"
+            _init_repo(repo)
+
+            # P1-2a: collision-free paths for A__B/C vs A/B__C
+            wt_ab_c = worktree.create_subtask_worktree(repo, "A__B", "C")
+            wt_a_bc = worktree.create_subtask_worktree(repo, "A", "B__C")
+            self.assertNotEqual(wt_ab_c["worktree_path"], wt_a_bc["worktree_path"])
+            p_ab_c = Path(wt_ab_c["worktree_path"])
+            (p_ab_c / "keep.txt").write_text("unsaved", encoding="utf-8")
+            worktree.remove_subtask_worktree(repo, "A", "B__C", force=True)
+            self.assertTrue((p_ab_c / "keep.txt").is_file())
+            worktree.remove_subtask_worktree(repo, "A__B", "C", force=True, delete_branch=True)
+
+            # P1-2b: refuse --force remove on foreign-owned branch at target path
+            wt_path = worktree.worktree_dir_for(repo, "Task", "Sub")
+            wt_path.parent.mkdir(parents=True, exist_ok=True)
+            _git(repo, "worktree", "add", "-b", "human-owned", str(wt_path), "HEAD")
+            (wt_path / "human.txt").write_text("keep", encoding="utf-8")
+            with self.assertRaises(worktree.WorktreeError):
+                worktree.remove_subtask_worktree(repo, "Task", "Sub", force=True)
+            self.assertTrue((wt_path / "human.txt").is_file())
+            _git(repo, "worktree", "remove", "--force", str(wt_path))
+            _git(repo, "branch", "-D", "human-owned")
+
+            # P1-3: .synapse-worktrees-untracked.txt must NOT be ignored as clean
+            wt_sub = worktree.create_subtask_worktree(repo, "tdirty", "s1")
+            p_sub = Path(wt_sub["worktree_path"])
+            (p_sub / "d.txt").write_text("d", encoding="utf-8")
+            _git(p_sub, "add", ".")
+            _git(p_sub, "commit", "-m", "d")
+            untracked_lookalike = repo / ".synapse-worktrees-untracked.txt"
+            untracked_lookalike.write_text("dirty", encoding="utf-8")
+            with self.assertRaises(worktree.WorktreeError):
+                worktree.integrate_subtask_worktree(repo, "tdirty", "s1")
+            untracked_lookalike.unlink()
+
+            # P1-4: existing manual MERGE_HEAD must NOT be aborted by candidate
+            _git(repo, "checkout", "-b", "human-merge")
+            _git(repo, "commit", "--allow-empty", "-m", "human empty")
+            _git(repo, "checkout", "main")
+            _git(repo, "merge", "--no-ff", "--no-commit", "human-merge")
+            self.assertIsNotNone(worktree._has_in_progress_op(repo))
+            with self.assertRaises(worktree.WorktreeError):
+                worktree.integrate_subtask_worktree(repo, "tdirty", "s1")
+            self.assertEqual(worktree._has_in_progress_op(repo), "MERGE_HEAD")
+            _git(repo, "merge", "--abort")
+            _git(repo, "branch", "-D", "human-merge")
+
+            # P2-2: target_branch rejects tag (no detached HEAD merge)
+            _git(repo, "tag", "synthetic-tag")
+            with self.assertRaises(worktree.WorktreeError):
+                worktree.integrate_subtask_worktree(repo, "tdirty", "s1", target_branch="synthetic-tag")
+            self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "main")
+
+            # P2-1: merge succeeds even if cleanup fails due to uncommitted file in subtask worktree
+            (p_sub / "unsaved.txt").write_text("keep me", encoding="utf-8")
+            res = worktree.integrate_subtask_worktree(repo, "tdirty", "s1", cleanup=True)
+            self.assertEqual(res["status"], "merged")
+            self.assertFalse(res["cleaned_up"])
+            self.assertTrue(res.get("cleanup_error"))
+            self.assertTrue((repo / "d.txt").is_file())
+            self.assertTrue((p_sub / "unsaved.txt").is_file())
+            worktree.remove_subtask_worktree(repo, "tdirty", "s1", force=True, delete_branch=True)
+
+            # P1-1: Windows junction at default root, explicit root, or ancestor must be rejected
+            if os.name == "nt":
+                ext_dir = root_tmp / "external_target"
+                ext_dir.mkdir()
+                default_wt = repo / ".synapse-worktrees"
+                if default_wt.exists():
+                    import shutil
+                    shutil.rmtree(default_wt)
+                mk = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(default_wt), str(ext_dir)],
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(mk.returncode, 0)
+                with self.assertRaises(worktree.WorktreeError):
+                    worktree.create_subtask_worktree(repo, "tjunc", "s1")
+                subprocess.run(["cmd", "/c", "rmdir", str(default_wt)], capture_output=True, check=False)
+
+                ancestor_link = root_tmp / "ancestor_junc"
+                mk2 = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(ancestor_link), str(ext_dir)],
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(mk2.returncode, 0)
+                with self.assertRaises(worktree.WorktreeError):
+                    worktree.create_subtask_worktree(
+                        repo, "tjunc2", "s1", worktree_root=ancestor_link / "nested"
+                    )
+                subprocess.run(["cmd", "/c", "rmdir", str(ancestor_link)], capture_output=True, check=False)
+
 
 if __name__ == "__main__":
     unittest.main()

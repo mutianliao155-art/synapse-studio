@@ -1,13 +1,14 @@
-"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.0).
+"""Opt-in Git Worktree isolation and safe `--no-ff` merge integrator for Synapse Studio (v1.2.1).
 
 All git invocations use `subprocess.run(..., shell=False)` with explicit argv lists.
-Worktree paths are strictly pinned inside `<repo_root>/.synapse-worktrees/` (or an explicit
-validated `worktree_root`) to prevent traversal or accidental deletion outside the root.
+Worktree roots and every existing ancestor component are checked for symlinks and
+Windows reparse points (junctions) before creating, merging, or removing worktrees.
 """
 from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from typing import Any
 DEFAULT_WORKTREE_DIRNAME = ".synapse-worktrees"
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_IN_PROGRESS_REFS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 
 
 class WorktreeError(RuntimeError):
@@ -26,6 +29,38 @@ def _validate_token(value: str, label: str) -> str:
     if not tok or not _SAFE_ID_RE.match(tok) or ".." in tok:
         raise WorktreeError(f"invalid {label}: {value!r}")
     return tok
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise WorktreeError(f"cannot inspect path {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return True
+    return False
+
+
+def _assert_no_reparse_chain(path: Path, label: str = "path") -> None:
+    """Reject symlinks and Windows junctions at `path` or any existing ancestor component."""
+    abs_path = Path(os.path.abspath(str(path)))
+    cur = abs_path
+    checked: set[str] = set()
+    while True:
+        key = str(cur)
+        if key in checked:
+            break
+        checked.add(key)
+        if cur != cur.parent and _is_reparse_or_symlink(cur):
+            raise WorktreeError(f"{label} contains symlink or reparse point (junction): {cur}")
+        if cur == cur.parent:
+            break
+        cur = cur.parent
 
 
 def _run_git(
@@ -57,29 +92,35 @@ def _run_git(
 
 
 def _resolve_repo_root(repo_dir: str | Path) -> Path:
-    candidate = Path(repo_dir).resolve()
-    if not candidate.is_dir():
-        raise WorktreeError(f"repository directory not found: {candidate}")
-    proc = _run_git(["rev-parse", "--show-toplevel"], candidate)
+    raw = Path(os.path.abspath(str(repo_dir)))
+    if not raw.is_dir():
+        raise WorktreeError(f"repository directory not found: {raw}")
+    proc = _run_git(["rev-parse", "--show-toplevel"], raw)
     if proc.returncode != 0:
-        raise WorktreeError(f"not a git repository: {candidate}")
-    return Path(proc.stdout.strip()).resolve()
+        raise WorktreeError(f"not a git repository: {raw}")
+    top = Path(proc.stdout.strip()).resolve()
+    return top
 
 
 def _resolve_worktree_root(repo_root: Path, worktree_root: str | Path | None = None) -> Path:
     if worktree_root is None:
-        return (repo_root / DEFAULT_WORKTREE_DIRNAME).resolve()
-    raw = Path(worktree_root)
-    if raw.is_symlink():
-        raise WorktreeError(f"worktree_root must not be a symlink: {raw}")
-    root = raw.resolve()
-    if root == root.parent:
-        raise WorktreeError(f"worktree_root must not be a filesystem root: {root}")
-    return root
+        raw_root = Path(os.path.abspath(str(repo_root / DEFAULT_WORKTREE_DIRNAME)))
+        _assert_no_reparse_chain(raw_root, "default worktree root")
+        return raw_root.resolve()
+    raw_root = Path(os.path.abspath(str(worktree_root)))
+    if raw_root == raw_root.parent:
+        raise WorktreeError(f"worktree_root must not be a filesystem root: {raw_root}")
+    _assert_no_reparse_chain(raw_root, "explicit worktree_root")
+    resolved = raw_root.resolve()
+    if resolved == resolved.parent:
+        raise WorktreeError(f"worktree_root must not be a filesystem root: {resolved}")
+    return resolved
 
 
 def _ensure_within_root(target: Path, root: Path, label: str = "worktree path") -> Path:
-    resolved_target = target.resolve()
+    raw_target = Path(os.path.abspath(str(target)))
+    _assert_no_reparse_chain(raw_target, label)
+    resolved_target = raw_target.resolve()
     resolved_root = root.resolve()
     try:
         resolved_target.relative_to(resolved_root)
@@ -104,11 +145,18 @@ def branch_name_for(parent_id: str, subtask_id: str) -> str:
     return f"synapse/{pid}/{sid}"
 
 
-def worktree_dir_for(repo_root: Path, parent_id: str, subtask_id: str, *, worktree_root: str | Path | None = None) -> Path:
+def worktree_dir_for(
+    repo_root: Path,
+    parent_id: str,
+    subtask_id: str,
+    *,
+    worktree_root: str | Path | None = None,
+) -> Path:
+    """Return a collision-free path `<root>/<parent_id>/<subtask_id>` verified free of reparse points."""
     pid = _validate_token(parent_id, "task_id")
     sid = _validate_token(subtask_id, "subtask_id")
     root = _resolve_worktree_root(repo_root, worktree_root)
-    return _ensure_within_root(root / f"{pid}__{sid}", root)
+    return _ensure_within_root(root / pid / sid, root)
 
 
 def list_worktrees(repo_dir: str | Path, *, managed_only: bool = False) -> list[dict[str, Any]]:
@@ -148,12 +196,20 @@ def list_worktrees(repo_dir: str | Path, *, managed_only: bool = False) -> list[
 
 def _is_dirty(path: Path) -> tuple[bool, list[str]]:
     proc = _run_git(["status", "--porcelain"], path, check=True)
-    ignored_prefix = f"?? {DEFAULT_WORKTREE_DIRNAME}"
+    ignored_exact = {f"?? {DEFAULT_WORKTREE_DIRNAME}", f"?? {DEFAULT_WORKTREE_DIRNAME}/"}
     lines = [
         ln for ln in proc.stdout.splitlines()
-        if ln.strip() and not ln.startswith(ignored_prefix)
+        if ln.strip() and ln.strip() not in ignored_exact
     ]
     return bool(lines), lines
+
+
+def _has_in_progress_op(repo_root: Path) -> str | None:
+    for ref in _IN_PROGRESS_REFS:
+        proc = _run_git(["rev-parse", "-q", "--verify", ref], repo_root)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return ref
+    return None
 
 
 def _ensure_local_git_exclude(repo_root: Path) -> None:
@@ -189,7 +245,9 @@ def _head_commit(path: Path) -> str:
 
 
 def worktree_status(worktree_path: str | Path, *, base_ref: str | None = None) -> dict[str, Any]:
-    wt = Path(worktree_path).resolve()
+    wt = Path(os.path.abspath(str(worktree_path)))
+    _assert_no_reparse_chain(wt, "worktree_path")
+    wt = wt.resolve()
     if not wt.is_dir():
         raise WorktreeError(f"worktree directory not found: {wt}")
     dirty, changed = _is_dirty(wt)
@@ -244,8 +302,9 @@ def create_subtask_worktree(
     if wt_path.exists():
         raise WorktreeError(f"worktree path already exists and is not registered: {wt_path}")
 
-    wt_root.mkdir(parents=True, exist_ok=True)
-    if wt_root == (repo_root / DEFAULT_WORKTREE_DIRNAME).resolve():
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_reparse_chain(wt_path, "worktree path")
+    if wt_root == Path(os.path.abspath(str(repo_root / DEFAULT_WORKTREE_DIRNAME))).resolve():
         _ensure_local_git_exclude(repo_root)
     if _branch_exists(repo_root, branch):
         _run_git(["worktree", "add", str(wt_path), branch], repo_root, check=True)
@@ -279,9 +338,10 @@ def integrate_subtask_worktree(
 ) -> dict[str, Any]:
     """Safely merge a subtask branch into `target_branch` using `git merge --no-ff`.
 
-    On merge conflict, immediately executes `git merge --abort` so the base repository
-    stays completely clean, preserves the subtask worktree for inspection, and returns
-    `status: "conflict"` with the exact conflicted file list.
+    Refuses to run when a merge/rebase/cherry-pick/revert is already in progress, when the
+    base working tree is dirty, or when `target_branch` is not an actual local branch ref.
+    Only aborts a merge that this call started. Post-merge cleanup failures never hide the
+    fact that the merge commit succeeded.
     """
     repo_root = _resolve_repo_root(repo_dir)
     branch = branch_name_for(parent_id, subtask_id)
@@ -290,6 +350,10 @@ def integrate_subtask_worktree(
 
     if not _branch_exists(repo_root, branch):
         raise WorktreeError(f"subtask branch does not exist: {branch}")
+
+    in_prog = _has_in_progress_op(repo_root)
+    if in_prog:
+        raise WorktreeError(f"repository has an in-progress {in_prog} operation; refusing to merge or abort")
 
     dirty_base, dirty_lines = _is_dirty(repo_root)
     if dirty_base:
@@ -301,13 +365,17 @@ def integrate_subtask_worktree(
     if cur_branch == "HEAD" and not target_branch:
         raise WorktreeError("base repository is in detached HEAD state; specify --target branch")
     dest_branch = str(target_branch or cur_branch).strip()
-    if dest_branch.startswith("-") or any(ch.isspace() for ch in dest_branch):
+    if not dest_branch or dest_branch.startswith("-") or ".." in dest_branch or any(ch.isspace() for ch in dest_branch):
         raise WorktreeError(f"invalid target_branch: {target_branch!r}")
     if dest_branch == branch:
         raise WorktreeError("cannot merge a subtask branch into itself")
+    if not _branch_exists(repo_root, dest_branch):
+        raise WorktreeError(f"target_branch is not an existing local branch (refs/heads/{dest_branch}): {dest_branch!r}")
 
     if dest_branch != cur_branch:
         _run_git(["checkout", dest_branch], repo_root, check=True)
+        if _current_branch(repo_root) != dest_branch:
+            raise WorktreeError(f"checkout did not land on branch {dest_branch!r}")
 
     msg = str(commit_message or f"synapse: merge {branch} into {dest_branch}").strip()
     before_head = _head_commit(repo_root)
@@ -315,8 +383,11 @@ def integrate_subtask_worktree(
 
     if merge_proc.returncode != 0:
         conflicts = _conflicted_files(repo_root)
-        abort_proc = _run_git(["merge", "--abort"], repo_root)
-        aborted = abort_proc.returncode == 0
+        # Only abort if *this* merge created a MERGE_HEAD state.
+        aborted = False
+        if _has_in_progress_op(repo_root) == "MERGE_HEAD":
+            abort_proc = _run_git(["merge", "--abort"], repo_root)
+            aborted = abort_proc.returncode == 0
         after_dirty, _ = _is_dirty(repo_root)
         return {
             "status": "conflict",
@@ -333,17 +404,21 @@ def integrate_subtask_worktree(
 
     merge_commit = _head_commit(repo_root)
     cleaned_up = False
+    cleanup_error = ""
     if cleanup and wt_path.exists():
-        remove_subtask_worktree(
-            repo_root,
-            parent_id,
-            subtask_id,
-            worktree_root=wt_root,
-            delete_branch=True,
-        )
-        cleaned_up = True
+        try:
+            remove_subtask_worktree(
+                repo_root,
+                parent_id,
+                subtask_id,
+                worktree_root=wt_root,
+                delete_branch=True,
+            )
+            cleaned_up = True
+        except Exception as exc:
+            cleanup_error = str(exc)
 
-    return {
+    res: dict[str, Any] = {
         "status": "merged",
         "merge_commit": merge_commit,
         "branch": branch,
@@ -351,6 +426,9 @@ def integrate_subtask_worktree(
         "worktree_path": "" if cleaned_up else (str(wt_path) if wt_path.exists() else ""),
         "cleaned_up": cleaned_up,
     }
+    if cleanup_error:
+        res["cleanup_error"] = cleanup_error
+    return res
 
 
 def remove_subtask_worktree(
@@ -366,13 +444,22 @@ def remove_subtask_worktree(
     branch = branch_name_for(parent_id, subtask_id)
     wt_root = _resolve_worktree_root(repo_root, worktree_root)
     wt_path = worktree_dir_for(repo_root, parent_id, subtask_id, worktree_root=wt_root)
+    wt_key = str(wt_path)
 
+    existing = {str(Path(it["path"]).resolve()): it for it in list_worktrees(repo_root)}
     removed_wt = False
     if wt_path.exists():
+        entry = existing.get(wt_key)
+        if entry is None:
+            raise WorktreeError(f"refusing to remove unregistered directory: {wt_path}")
+        if entry.get("branch") != branch:
+            raise WorktreeError(
+                f"refusing to remove worktree bound to branch {entry.get('branch')!r}, expected {branch!r}"
+            )
         args = ["worktree", "remove"]
         if force:
             args.append("--force")
-        args.append(str(wt_path))
+        args.append(wt_key)
         _run_git(args, repo_root, check=True)
         removed_wt = True
     else:
@@ -386,7 +473,7 @@ def remove_subtask_worktree(
 
     return {
         "status": "removed",
-        "worktree_path": str(wt_path),
+        "worktree_path": wt_key,
         "branch": branch,
         "removed_worktree": removed_wt,
         "deleted_branch": deleted_branch,
