@@ -75,7 +75,12 @@ class TestV072PinnedExportPublish(unittest.TestCase):
                         return real_link(src, dst, *args, **kwargs)
 
                     with patch.object(audit_mod.os, "link", side_effect=_race_before_link):
-                        res = export_audit_bundle(st, fmt="markdown")
+                        try:
+                            export_audit_bundle(st, fmt="markdown")
+                        except (FileNotFoundError, ValueError):
+                            # On POSIX, rmtree(exp_dir) unlinks the staged file inside the pinned dir_fd,
+                            # so os.link(..., dst_dir_fd=dir_fd) fails closed without touching `outside`.
+                            pass
 
                 # Critical invariant on ALL platforms: external target receives ZERO writes!
                 self.assertEqual(list(outside.iterdir()), [])
