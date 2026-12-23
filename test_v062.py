@@ -36,14 +36,14 @@ class TestV062SnapshotDriftBoundary(unittest.TestCase):
                 st.registry.add(Agent("Gamma", "manual", ["signoff"], ["verify"]))
                 t1 = st.relay.submit("Alpha", "P", "初版任务")
 
-            db_path = root / "data/tasks.sqlite"
+            db_path = (root / "data/tasks.sqlite").resolve()
             orig_read_bytes = Path.read_bytes
             injected = {"done": False}
             t2_holder = {}
 
             def read_bytes_with_single_commit_and_close(self_path):
                 raw = orig_read_bytes(self_path)
-                if self_path == db_path and not injected["done"]:
+                if self_path.resolve() == db_path and not injected["done"]:
                     injected["done"] = True
                     # Simulate a writer opening, committing a new task, and cleanly closing right before 2nd stat()
                     with Station(root, key) as w:
@@ -80,7 +80,7 @@ class TestV062SnapshotDriftBoundary(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "station"
             Station.create(root)
-            db_path = root / "data/tasks.sqlite"
+            db_path = (root / "data/tasks.sqlite").resolve()
             before = _snapshot_tree(root)
 
             orig_stat = Path.stat
