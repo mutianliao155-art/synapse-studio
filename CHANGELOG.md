@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0
+
+- **Public contract freeze (`CONTRACTS.md`)**: Formally froze the `1.x` SQLite ledger schema, 15 CLI subcommands, MCP protocol surface (7 tools, 5 resources, 2 resource templates, 2 prompts, 16 `FORBIDDEN_TOOLS` human-approval gates), and local HTTP/SSE API contracts.
+- **Standard packaging & portable release (`pyproject.toml`, `build_release.py`)**: Added zero-dependency PEP 621 packaging (`synapse-studio`, `synapse-cli`, `synapse-demo` console scripts + static asset resolution) and deterministic stdlib-only portable ZIP + SHA-256 release builder.
+- **1-minute isolated demo (`demo.py`)**: Added self-contained end-to-end demo (workflow template -> human plan approval -> verified artifact merge -> backup -> audit export -> health check) running in an auto-cleaned temporary directory.
+- **Contract regression suite (`test_v100.py`)**: Locked version consistency, frozen CLI/MCP surfaces, demo execution, `pyproject.toml` validity, and portable ZIP build/extract smoke checks.
+
 ## v0.7.2
 
 - **Fixed P2-1 final publish TOCTOU race in `export_audit_bundle()`**: Added `_pin_exports_dir()` to bind the verified `exports/` directory identity directly to the `os.replace()` publish step (Windows: `CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and no `FILE_SHARE_DELETE` + `GetFileInformationByHandle` / `GetFinalPathNameByHandleW` verification; POSIX: `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` + `os.replace(..., dst_dir_fd=dir_fd)`), closing the post-check publish race window.

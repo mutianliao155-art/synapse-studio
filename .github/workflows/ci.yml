@@ -28,3 +28,6 @@ jobs:
 
       - name: Run unit tests & release audit
         run: python -B -E -S -X utf8 -m unittest discover -v
+
+      - name: Run 1-minute isolated demo
+        run: python -B -E -S -X utf8 demo.py --json

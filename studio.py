@@ -6,6 +6,7 @@ import queue
 import secrets
 import select
 import socket
+import sys
 import tempfile
 import threading
 import webbrowser
@@ -20,7 +21,8 @@ from scheduler import DagDispatcher
 from station import Station, Agent, PROFILES, write_json, read
 from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
 
-HERE = Path(__file__).resolve().parent
+_MODULE_DIR = Path(__file__).resolve().parent
+HERE = _MODULE_DIR if (_MODULE_DIR / "index.html").is_file() else (Path(sys.prefix) / "share" / "synapse-studio")
 
 
 class EventBus:
@@ -639,11 +641,11 @@ class Server(ThreadingHTTPServer):
         return sock,addr
 
 
-if __name__ == "__main__":
+def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--home",type=Path,default=Path.home()/"Synapse Studio")
     p.add_argument("--headless",action="store_true")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     with Server(("127.0.0.1",0), Handler) as server:
         server.app = Studio(args.home)
         server.token = secrets.token_urlsafe(32)
@@ -660,4 +662,9 @@ if __name__ == "__main__":
             pass
         finally:
             server.app.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 

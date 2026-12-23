@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synapse-studio"
+version = "1.0.0"
+description = "Lightweight, local-first, zero-dependency multi-Agent task ledger, MCP server, and controlled dispatch workbench."
+readme = "README.en.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["multi-agent", "mcp", "sqlite", "workflow", "local-first", "orchestration"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/mutianliao155-art/synapse-studio"
+Repository = "https://github.com/mutianliao155-art/synapse-studio"
+Changelog = "https://github.com/mutianliao155-art/synapse-studio/blob/main/CHANGELOG.md"
+
+[project.scripts]
+synapse-studio = "studio:main"
+synapse-cli = "cli:main"
+synapse-demo = "demo:main"
+
+[tool.setuptools]
+py-modules = [
+    "adapters",
+    "audit",
+    "build_release",
+    "cli",
+    "demo",
+    "discovery",
+    "evidence",
+    "install",
+    "mcp_server",
+    "registry",
+    "relay",
+    "roundtable",
+    "scheduler",
+    "station",
+    "studio",
+    "workflows",
+]
+
+[tool.setuptools.data-files]
+"share/synapse-studio" = [
+    "index.html",
+    "logo.svg",
+    "studio.css",
+    "studio.js",
+    "discover.js",
+    "Start.cmd",
+    "README.md",
+    "README.en.md",
+    "CONTRACTS.md",
+    "LICENSE",
+]
+"share/synapse-studio/profiles" = [
+    "profiles/minimal.example.json",
+    "profiles/personal.example.json",
+    "profiles/office.example.json",
+]

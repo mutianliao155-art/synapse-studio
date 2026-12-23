@@ -1,22 +1,25 @@
-# Synapse Studio (v0.7.2)
+# Synapse Studio (v1.0.0)
 
-[中文说明](README.md) | **English**
+[中文说明](README.md) | **English** | [Public Contracts](CONTRACTS.md)
 
-A lightweight, local-first, zero-dependency multi-Agent task ledger and controlled dispatch workbench. Built purely on the Python 3.10+ standard library and SQLite, it provides a durable state machine, checkpoint handoffs, controlled dispatch, verified result collection, and a cross-entry relay CLI (does not call LLMs directly or run `git merge`).
+A lightweight, local-first, zero-dependency multi-Agent task ledger, built-in MCP server, and controlled dispatch workbench. Built purely on the Python 3.10+ standard library and SQLite, it provides a durable state machine, checkpoint handoffs, controlled dispatch, verified result collection, workflow templates, and audit evidence-chain exports (never calls LLMs directly or runs `git merge`).
 
 ## Quick Start
 
 - **Requirements**: Python 3.10+ (with SQLite) and a modern browser. No admin rights, API keys, third-party packages, or background daemons required.
-- **Launch directly**: Double-click `Start.cmd` on Windows, or run:
+- **1-Minute Isolated Demo** (temporary directory, zero side effects):
   ```bash
-  python -B -E -S -X utf8 studio.py
+  python -B -E -S -X utf8 demo.py
   ```
-  The server binds only to an ephemeral `127.0.0.1` port with a random session token. Do not expose or share the launch URL.
-- **Standalone install**: Double-click `Install.cmd` to install into `Synapse Studio App` under your user home directory, or run:
+- **Launch directly**: Double-click `Start.cmd` on Windows, or run `python -B -E -S -X utf8 studio.py`. The server binds only to an ephemeral `127.0.0.1` port with a random session token. Do not expose or share the launch URL.
+- **Standard Python package (`pyproject.toml`, zero runtime dependencies)**:
   ```bash
-  python -B -E -S -X utf8 install.py "target-new-directory"
+  pip install .
+  synapse-studio        # Launch local cockpit
+  synapse-cli --help    # CLI & MCP entry point
+  synapse-demo          # Run 1-minute demo
   ```
-  The installer copies only runtime files and refuses to overwrite an existing directory. Program files and station data (defaulting to `Synapse Studio` under your home directory) are stored separately.
+- **Standalone install / Portable ZIP**: Double-click `Install.cmd` or run `python -B -E -S -X utf8 install.py "target-new-directory"`; or build a deterministic portable ZIP + SHA-256 checksum via `python -B -E -S -X utf8 build_release.py --out-dir dist`.
 
 ## Core Features
 
@@ -51,6 +54,15 @@ A lightweight, local-first, zero-dependency multi-Agent task ledger and controll
 6. **Multi-Agent Roundtable & Controlled DAG Auto-Dispatch (`roundtable.py`, `scheduler.py`)**
    - Supports structured multi-round discussions (`propose`, `critique`, `revise`, `approve`) with per-call random-nonce untrusted-data framing against prompt injection, unanimous convergence checks, round caps, and mid-run cancellation.
    - Validates subtask DAG plans (cycle/self-dependency detection, depth/subtask caps, active assignee checks) and enforces single-click human approval with `plan_sha256` TOCTOU protection; once approved, `DagDispatcher` dispatches ready subtasks with bounded concurrency (default `max_concurrent=2`), auto-verifies and merges completed subtasks, trips a circuit breaker (`paused`) on any failure, terminates running subprocesses on `abort_plan`, and advances the parent task to `awaiting_user` once all subtasks merge.
+7. **Built-in Stdio MCP Server, Real-Time SSE Cockpit & Workflow Templates (`mcp_server.py`, `workflows.py`)**
+   - Exposes a zero-dependency Stdio MCP server (`cli.py --station <dir> mcp-server`) with 7 read/draft tools, 5 resources, 2 resource templates, and 2 prompts while strictly prohibiting all 16 human-approval and maintenance actions in `FORBIDDEN_TOOLS`; includes safe dry-run/backup `cli.py mcp-install`.
+   - Includes `/events` SSE live updates, pending-approval focus with tiered alerts, inline SVG DAG visualization, and 3 built-in workflow templates (`dev-review-signoff`, `parallel-audit`, `roundtable-plan`) that always produce a `draft` DAG behind human approval.
+8. **Audit Timeline, Evidence-Chain Export, Health Self-Check & Confirmed Compaction (`audit.py`)**
+   - Provides `audit-export` (Markdown/JSON with kernel-pinned `exports/` publish against TOCTOU), strictly read-only `health` (SQLite integrity, evidence re-verification, full sidecar-free backup audit), and human-confirmed `compact --confirm` (with WAL checkpoint busy gate).
+
+## Public Contracts & Stability
+
+- Starting with `v1.0.0`, the SQLite schema, CLI subcommands, MCP surface, and local HTTP/SSE contracts are frozen for the `1.x` series. See [CONTRACTS.md](CONTRACTS.md).
 
 ## Testing & Verification
 

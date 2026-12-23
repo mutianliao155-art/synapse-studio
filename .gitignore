@@ -9,3 +9,6 @@ backups/
 exports/
 stations/
 *.private.json
+dist/
+build/
+*.egg-info/
