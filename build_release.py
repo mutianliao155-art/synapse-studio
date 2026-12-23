@@ -35,7 +35,7 @@ def collect_release_files(src: Path = ROOT) -> list[Path]:
     return out
 
 
-def build_portable_zip(out_dir: Path, *, version: str = "1.1.0", src: Path = ROOT) -> dict:
+def build_portable_zip(out_dir: Path, *, version: str = "1.1.1", src: Path = ROOT) -> dict:
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     files = collect_release_files(src)
@@ -65,7 +65,7 @@ def build_portable_zip(out_dir: Path, *, version: str = "1.1.0", src: Path = ROO
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Build deterministic portable Synapse Studio ZIP.")
-    parser.add_argument("--version", default="1.1.0")
+    parser.add_argument("--version", default="1.1.1")
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args(argv)
 

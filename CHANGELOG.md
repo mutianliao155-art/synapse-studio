@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.1
+
+- **Fixed P1 process-tree termination & anti-double-run gate (`adapters.py`, `scheduler.py`, `context_pack.py`)**: `SubprocessRunner` now binds external CLI executions to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `TerminateJobObject` + `QueryInformationJobObject` 0-PID verification) or POSIX process group (`start_new_session=True` + `os.killpg` verification). Timeout failover is blocked unless complete process-tree termination is proven.
+- **Fixed P1 pre-failover receipt identity & schema gate (`scheduler.py`)**: `DagDispatcher` now runs strict `normalize_result` validation (verifying `task_id`, `actor`, `dispatch_id`, schema, artifacts, and `test_receipt`) *before* evaluating provider failover, and confirms task `state`/`active_dispatch`/parent `plan_status` inside the failover check.
+- **Fixed P1 strict roundtable CLI & script validation (`cli.py`)**: `cli.py roundtable` now rejects failed/timed-out/non-completed CLI adapter results, missing/invalid `stance` values, and exhausted `--script` inputs instead of fabricating `propose`/`approve` votes, preserving prior valid entries and leaving `plan_status` untouched.
+- **Fixed P2 ancestor junction/reparse-point checks & bounded spec reads (`evidence.py`, `context_pack.py`)**: `resolve_safe_file` now walks every path component below allowed roots to reject internal or external directory junctions/symlinks; `load_spec_context` validates `fstat` and reads bounded bytes from the open file descriptor; `build_takeover_brief` redacts `excerpt` when spec integrity is `tampered`.
+- **Fixed P2 contract version alignment (`CONTRACTS.md`, `demo.py`)**: Synced `CONTRACTS.md` `serverInfo.version` and `demo.py` banner to `1.1.1` and expanded `test_v110.py` with real-subprocess descendant-kill, wrong-receipt identity, roundtable failure/exhausted-script, and internal junction regression tests.
+
 ## v1.1.0
 
 - **Rich task specifications (`context_pack.py`, `relay.py`, `adapters.py`, `examples/cli_bridge.py`)**: Tasks now support attaching station-internal UTF-8 spec documents (`spec_path` + `spec_sha256`, strictly validated against path traversal, symlinks, junctions, and hardlinks). Dispatch envelopes and `cli_bridge.py` automatically inject verified `spec_excerpt` and nonce-framed roundtable `discussion_excerpt` into external CLI prompts.

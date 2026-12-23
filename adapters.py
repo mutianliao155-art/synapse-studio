@@ -1,6 +1,8 @@
 """Adapters receive a detached task snapshot only, never the ledger or user key."""
+import ctypes
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -18,6 +20,177 @@ BASE_ENV_KEYS = (
     "TEMP", "TMP", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH",
     "LANG", "LC_ALL", "LC_CTYPE", "PYTHONUTF8",
 )
+
+
+if os.name == "nt":
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    class _JOBOBJECT_BASIC_PROCESS_ID_LIST(ctypes.Structure):
+        _fields_ = [
+            ("NumberOfAssignedProcesses", ctypes.c_uint32),
+            ("NumberOfProcessIdsInList", ctypes.c_uint32),
+            ("ProcessIdList", ctypes.c_size_t * 64),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    _kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    _kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    _kernel32.SetInformationJobObject.restype = ctypes.c_int
+    _kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    _kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    _kernel32.TerminateJobObject.restype = ctypes.c_int
+    _kernel32.QueryInformationJobObject.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p
+    ]
+    _kernel32.QueryInformationJobObject.restype = ctypes.c_int
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _kernel32.CloseHandle.restype = ctypes.c_int
+
+    class _WinJobGuard:
+        """Windows Job Object guard ensuring complete descendant process-tree termination."""
+        def __init__(self):
+            self.handle = _kernel32.CreateJobObjectW(None, None)
+            self.assigned = False
+            if self.handle:
+                info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if not _kernel32.SetInformationJobObject(
+                    self.handle,
+                    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    ctypes.byref(info),
+                    ctypes.sizeof(info),
+                ):
+                    self.close()
+
+        def assign(self, proc) -> bool:
+            if not self.handle:
+                return False
+            ok = bool(_kernel32.AssignProcessToJobObject(self.handle, ctypes.c_void_p(int(proc._handle))))
+            self.assigned = ok
+            return ok
+
+        def terminate_and_verify(self, proc, timeout: float = 2.0) -> bool:
+            if not self.handle or not self.assigned:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=min(timeout, 2.0),
+                        check=False,
+                    )
+                except Exception:
+                    pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return False
+            term_ok = bool(_kernel32.TerminateJobObject(self.handle, 1))
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                pid_list = _JOBOBJECT_BASIC_PROCESS_ID_LIST()
+                q_ok = bool(_kernel32.QueryInformationJobObject(
+                    self.handle,
+                    _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    ctypes.byref(pid_list),
+                    ctypes.sizeof(pid_list),
+                    None,
+                ))
+                if term_ok and q_ok and pid_list.NumberOfAssignedProcesses == 0 and proc.poll() is not None:
+                    return True
+                time.sleep(0.02)
+            return False
+
+        def close(self):
+            if self.handle:
+                try:
+                    _kernel32.CloseHandle(self.handle)
+                finally:
+                    self.handle = None
+                    self.assigned = False
+
+
+def _terminate_posix_process_tree(proc, timeout: float = 2.0) -> bool:
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return proc.poll() is not None
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + (timeout * 0.5)
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            if proc.poll() is not None:
+                return True
+        except OSError:
+            break
+        time.sleep(0.02)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return proc.poll() is not None
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    deadline2 = time.monotonic() + (timeout * 0.5)
+    while time.monotonic() < deadline2:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            if proc.poll() is not None:
+                return True
+        except OSError:
+            return False
+        time.sleep(0.02)
+    return False
 
 
 def normalize_result(raw, *, task, actor, require_dispatch_id=False, allowed_roots=None):
@@ -136,8 +309,7 @@ class SubprocessRunner:
             raise PermissionError(f"CLI command not allowlisted for {actor}")
         entry = self.allowlist[actor]
         env = self._build_env(entry, envelope)
-        proc = subprocess.Popen(
-            entry["argv"],
+        popen_kwargs = dict(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -148,55 +320,75 @@ class SubprocessRunner:
             encoding="utf-8",
             errors="replace",
         )
-        io_box = {}
+        win_job = None
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            win_job = _WinJobGuard()
+        else:
+            popen_kwargs["start_new_session"] = True
 
-        def _comm():
-            try:
-                io_box["out"], io_box["err"] = proc.communicate(input=payload_json)
-            except Exception as exc:
-                io_box["exc"] = exc
+        proc = subprocess.Popen(entry["argv"], **popen_kwargs)
+        try:
+            if win_job is not None:
+                win_job.assign(proc)
+            io_box = {}
 
-        comm_thread = threading.Thread(target=_comm, daemon=True)
-        comm_thread.start()
-        deadline = time.monotonic() + entry["timeout"]
-        cancelled = False
-        timed_out = False
-        while comm_thread.is_alive():
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                break
-            if time.monotonic() >= deadline:
-                timed_out = True
-                break
-            comm_thread.join(0.05)
-
-        if cancelled or timed_out:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            comm_thread.join(1.0)
-            if comm_thread.is_alive():
+            def _comm():
                 try:
-                    proc.kill()
-                except OSError:
+                    io_box["out"], io_box["err"] = proc.communicate(input=payload_json)
+                except Exception as exc:
+                    io_box["exc"] = exc
+
+            comm_thread = threading.Thread(target=_comm, daemon=True)
+            comm_thread.start()
+            deadline = time.monotonic() + entry["timeout"]
+            cancelled = False
+            timed_out = False
+            while comm_thread.is_alive():
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                comm_thread.join(0.05)
+
+            if cancelled or timed_out:
+                if win_job is not None:
+                    tree_terminated = win_job.terminate_and_verify(proc, timeout=2.0)
+                else:
+                    tree_terminated = _terminate_posix_process_tree(proc, timeout=2.0)
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
                     pass
                 comm_thread.join(1.0)
-            if cancelled:
-                return dict(status="cancelled", returncode=proc.returncode)
-            return dict(
-                status="timeout",
-                auto_result=dict(
-                    task_id=envelope.get("id"),
-                    dispatch_id=envelope.get("dispatch_id"),
-                    actor=actor,
-                    outcome="failed",
-                    done=f"CLI 执行超时（{entry['timeout']:g}s），已中止进程",
-                    next_step="核对外部 CLI 状态后再决定是否重新授权",
-                ),
-            )
-        if "exc" in io_box:
-            raise io_box["exc"]
+                if proc.poll() is None:
+                    tree_terminated = False
+                if cancelled:
+                    return dict(status="cancelled", returncode=proc.returncode, process_tree_terminated=tree_terminated)
+                done_msg = (
+                    f"CLI 执行超时（{entry['timeout']:g}s），已中止进程树"
+                    if tree_terminated
+                    else f"CLI 执行超时（{entry['timeout']:g}s），未能确认旧进程树全部退场，暂停待对账"
+                )
+                return dict(
+                    status="timeout",
+                    process_tree_terminated=tree_terminated,
+                    auto_result=dict(
+                        task_id=envelope.get("id"),
+                        dispatch_id=envelope.get("dispatch_id"),
+                        actor=actor,
+                        outcome="failed",
+                        done=done_msg,
+                        next_step="核对外部 CLI 状态后再决定是否重新授权",
+                    ),
+                )
+            if "exc" in io_box:
+                raise io_box["exc"]
+        finally:
+            if win_job is not None:
+                win_job.close()
         stdout = io_box.get("out") or ""
         stderr = io_box.get("err") or ""
         if proc.returncode != 0:

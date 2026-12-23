@@ -1,6 +1,8 @@
 """Verifiable artifact hashing, test receipt validation, and merge gate checks."""
 import hashlib
+import os
 import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,15 +54,47 @@ def _check_path_syntax(path_str: str):
     return s
 
 
+def _is_reparse_or_link(p: Path) -> bool:
+    if p.is_symlink() or getattr(p, "is_junction", lambda: False)():
+        return True
+    try:
+        lst = os.lstat(p)
+    except OSError:
+        return False
+    attrs = getattr(lst, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(attrs & reparse_flag)
+
+
+def _check_no_link_components(base: Path, rel_parts: tuple[str, ...]) -> None:
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if _is_reparse_or_link(cur):
+            raise ValueError("artifact path cannot contain a symlink or junction")
+
+
 def resolve_safe_file(path_str: str, allowed_roots):
     s = _check_path_syntax(path_str)
-    roots = [Path(r).resolve() for r in allowed_roots]
+    raw_roots = [Path(r) for r in allowed_roots]
+    roots = [r.resolve() for r in raw_roots]
     if not roots:
         raise ValueError("allowed_roots required")
     raw = Path(s)
-    candidate = raw if raw.is_absolute() else (roots[0] / raw)
-    if candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)():
-        raise ValueError("artifact path cannot be a symlink or junction")
+    if not raw.is_absolute():
+        candidate = roots[0] / raw
+        _check_no_link_components(roots[0], raw.parts)
+    else:
+        candidate = raw
+        if _is_reparse_or_link(candidate):
+            raise ValueError("artifact path cannot contain a symlink or junction")
+        for base in (*roots, *raw_roots):
+            try:
+                rel = candidate.relative_to(base)
+            except ValueError:
+                continue
+            _check_no_link_components(base, rel.parts)
+            break
     resolved = candidate.resolve(strict=True)
     if not any(resolved.is_relative_to(r) for r in roots):
         raise ValueError("artifact path outside allowed workspace")

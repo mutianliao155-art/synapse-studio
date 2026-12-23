@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synapse-studio"
-version = "1.1.0"
+version = "1.1.1"
 description = "Lightweight, local-first, zero-dependency multi-Agent task ledger, MCP server, and controlled dispatch workbench."
 readme = "README.en.md"
 license = { text = "MIT" }

@@ -1,7 +1,7 @@
 """Bounded concurrent DAG scheduler for approved Synapse Studio subtask plans."""
 import threading
 
-from adapters import CLI, Mock
+from adapters import CLI, Mock, SubprocessRunner, normalize_result
 
 
 class DagDispatcher:
@@ -183,15 +183,37 @@ class DagDispatcher:
         except Exception:
             pass
 
-    def _try_failover_locked(self, sub_id: str, actor: str, reason: str, *, status: str | None = None, test_receipt: dict | None = None) -> bool:
+    def _try_failover_locked(
+        self,
+        sub_id: str,
+        actor: str,
+        reason: str,
+        *,
+        status: str | None = None,
+        test_receipt: dict | None = None,
+        expected_dispatch_id: str | None = None,
+        parent_id: str | None = None,
+        process_tree_terminated: bool | None = None,
+    ) -> bool:
         pools = getattr(self.station, "fallback_pools", None) or {}
         if not pools or self.station.registry.closed:
             return False
         from context_pack import is_failover_eligible, select_fallback_agent
-        if not is_failover_eligible(reason, status=status, test_receipt=test_receipt):
+        if not is_failover_eligible(
+            reason,
+            status=status,
+            test_receipt=test_receipt,
+            process_tree_terminated=process_tree_terminated,
+        ):
             return False
+        if parent_id:
+            parent = self.station.relay.resume(resume_id=parent_id)
+            if parent.get("plan_status") != "approved":
+                return False
         cur = self.station.relay.resume(resume_id=sub_id)
-        if "id" not in cur or cur.get("coordinator") != actor:
+        if "id" not in cur or cur.get("state") != "running" or cur.get("coordinator") != actor:
+            return False
+        if expected_dispatch_id is not None and cur.get("active_dispatch") != expected_dispatch_id:
             return False
         history = cur.get("failover_history") or []
         tried = {actor}
@@ -240,7 +262,14 @@ class DagDispatcher:
                     if rec["cancel"].is_set() or self.station.registry.closed:
                         self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, "父计划已中止，中断子任务", "如需执行请新建计划")
                         return
-                    if self._try_failover_locked(sub_id, actor, str(exc), status="error"):
+                    if self._try_failover_locked(
+                        sub_id,
+                        actor,
+                        str(exc),
+                        status="error",
+                        expected_dispatch_id=dispatch_id,
+                        parent_id=parent_id,
+                    ):
                         return
                     self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, f"子任务派发异常：{exc}", "核对执行器状态后再恢复计划")
                     self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 派发异常：{exc}", rec)
@@ -259,15 +288,32 @@ class DagDispatcher:
                     return
                 try:
                     if isinstance(res, dict) and "auto_result" in res:
-                        ar = res.get("auto_result") or {}
+                        norm = normalize_result(
+                            res["auto_result"],
+                            task=cur,
+                            actor=actor,
+                            require_dispatch_id=True,
+                            allowed_roots=[self.station.root],
+                        )
+                        tree_ok = res.get("process_tree_terminated")
                         if (
-                            ar.get("outcome") == "failed"
+                            isinstance(adapter, CLI)
+                            and isinstance(adapter.runner, SubprocessRunner)
+                            and res.get("status") == "timeout"
+                            and tree_ok is not True
+                        ):
+                            tree_ok = False
+                        if (
+                            norm["outcome"] == "failed"
                             and self._try_failover_locked(
                                 sub_id,
                                 actor,
-                                ar.get("done", ""),
+                                norm["done"],
                                 status=res.get("status"),
-                                test_receipt=ar.get("test_receipt"),
+                                test_receipt=norm.get("test_receipt"),
+                                expected_dispatch_id=dispatch_id,
+                                parent_id=parent_id,
+                                process_tree_terminated=tree_ok,
                             )
                         ):
                             return

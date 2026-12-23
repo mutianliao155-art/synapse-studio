@@ -378,6 +378,197 @@ class TestV110AutonomyFoundations(unittest.TestCase):
         meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn("context_pack", meta["tool"]["setuptools"]["py-modules"])
 
+    def test_v111_process_tree_termination_on_timeout(self):
+        import os
+        import subprocess
+        from adapters import SubprocessRunner
+
+        self.assertFalse(is_failover_eligible("timeout", status="timeout", process_tree_terminated=False))
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            pid_file = base / "grandchild.pid"
+            child_script = base / "spawn_nested.py"
+            child_script.write_text(
+                "import os, subprocess, sys, time\n"
+                "sys.stdin.read()\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"open(r'{pid_file}', 'w', encoding='utf-8').write(str(p.pid))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            runner = SubprocessRunner({
+                "claude": {"argv": [sys.executable, str(child_script)], "timeout": 0.6},
+            })
+            payload = json.dumps({"id": "t1", "dispatch_id": "d1", "coordinator": "claude"})
+            res = runner(payload)
+            self.assertEqual(res["status"], "timeout")
+            self.assertTrue(res["process_tree_terminated"])
+            self.assertTrue(pid_file.exists(), "grandchild should have been spawned before timeout")
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Verify grandchild process is already dead immediately after runner returns
+            if os.name == "nt":
+                import ctypes
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                h = k32.OpenProcess(0x1000, False, gc_pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                if h:
+                    code = ctypes.c_uint32()
+                    k32.GetExitCodeProcess(h, ctypes.byref(code))
+                    k32.CloseHandle(h)
+                    self.assertNotEqual(code.value, 259, "grandchild process must not remain STILL_ACTIVE")
+            else:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gc_pid, 0)
+
+    def test_v111_wrong_receipt_identity_blocks_failover(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "st"
+            self._create_three_agent_station(
+                root,
+                fallback_pools={"codex": ["claude", "gemini"]},
+                cli_agents={"codex", "claude", "gemini"},
+            )
+            calls = []
+
+            def bad_identity_runner(payload_json, *, cancel_event=None):
+                env = json.loads(payload_json)
+                calls.append(env["coordinator"])
+                return {
+                    "status": "failed",
+                    "returncode": 1,
+                    "auto_result": {
+                        "task_id": "wrong-task-id",
+                        "dispatch_id": "stale-dispatch-id",
+                        "actor": "unrelated-actor",
+                        "outcome": "failed",
+                        "done": "HTTP 429 Too Many Requests",
+                        "next_step": "retry",
+                    },
+                }
+
+            key = object()
+            with Station(root, key) as st:
+                st.dispatcher.adapters["cli"] = CLI(bad_identity_runner)
+                parent = st.relay.submit("codex", "demo", "错误身份回执阻断切换验证")
+                plan = {
+                    "summary": "单步身份校验",
+                    "max_concurrent": 1,
+                    "subtasks": [
+                        {"key": "impl", "title": "实现", "assignee": "codex", "depends_on": [], "acceptance": {"checks": ["通过"]}},
+                    ],
+                }
+                st.relay.set_plan(parent["id"], plan, status="converged")
+                st.relay.approve_plan(parent["id"], user_key=key)
+
+                dag = DagDispatcher(st, key)
+                try:
+                    dag.start_parent(parent["id"])
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        if st.relay.resume(resume_id=parent["id"]).get("plan_status") in ("completed", "paused"):
+                            break
+                        time.sleep(0.05)
+                finally:
+                    dag.close()
+
+                self.assertEqual(calls, ["codex"])
+                self.assertEqual(st.relay.resume(resume_id=parent["id"])["plan_status"], "paused")
+                subs = st.relay.get_subtasks(parent["id"])
+                self.assertEqual(subs[0]["coordinator"], "codex")
+                self.assertEqual(subs[0].get("failover_history") or [], [])
+
+    def test_v111_roundtable_rejects_failed_cli_and_exhausted_script(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "st"
+            self._create_three_agent_station(root, cli_agents={"codex", "claude"})
+            fail_cli = base / "fail_429.py"
+            fail_cli.write_text("import sys; sys.stdin.read(); sys.stderr.write('HTTP 429\\n'); sys.exit(1)\n", encoding="utf-8")
+            (root / "config/cli_allowlist.private.json").write_text(
+                json.dumps({
+                    "codex": {"argv": [sys.executable, str(fail_cli)], "timeout": 10},
+                    "claude": {"argv": [sys.executable, str(fail_cli)], "timeout": 10},
+                }),
+                encoding="utf-8",
+            )
+            created = run_cli([
+                "--station", str(root),
+                "create", "--project", "demo", "--title", "圆桌失败负控", "--assignee", "codex",
+            ])
+            tid = created["task"]["id"]
+            draft_plan = {
+                "summary": "初始草案",
+                "max_concurrent": 1,
+                "subtasks": [{"key": "a", "title": "步骤A", "assignee": "codex", "depends_on": [], "acceptance": {"checks": ["ok"]}}],
+            }
+            plan_file = base / "draft.json"
+            plan_file.write_text(json.dumps(draft_plan, ensure_ascii=False), encoding="utf-8")
+            run_cli(["--station", str(root), "plan-set", tid, "--plan-file", str(plan_file)])
+
+            # Failed CLI must interrupt roundtable without fake approve or converged plan
+            with self.assertRaises(RuntimeError):
+                run_cli(["--station", str(root), "roundtable", tid, "--participants", "codex,claude", "--max-rounds", "2"])
+            st_after = run_cli(["--station", str(root), "status", tid])["task"]
+            self.assertEqual(st_after["plan_status"], "draft")
+            self.assertEqual(len(st_after.get("discussion") or []), 0)
+
+            # Exhausted script must not fabricate approve votes, while preserving valid recorded turns
+            short_script = base / "short_script.json"
+            short_script.write_text(json.dumps([
+                {"actor": "codex", "stance": "propose", "content": "先出第一版方案"},
+            ], ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                run_cli([
+                    "--station", str(root), "roundtable", tid,
+                    "--participants", "codex,claude", "--max-rounds", "2", "--script", str(short_script),
+                ])
+            st_after2 = run_cli(["--station", str(root), "status", tid])["task"]
+            self.assertEqual(st_after2["plan_status"], "draft")
+            self.assertEqual(len(st_after2.get("discussion") or []), 1)
+            self.assertEqual(st_after2["discussion"][0]["stance"], "propose")
+
+    def test_v111_internal_junction_rejected_and_tampered_excerpt_redacted(self):
+        import os
+        import subprocess
+        from mcp_server import SERVER_VERSION
+
+        contracts_txt = (ROOT / "CONTRACTS.md").read_text(encoding="utf-8")
+        self.assertIn(f'"version": "{SERVER_VERSION}"', contracts_txt)
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "st"
+            self._create_three_agent_station(root)
+            real_dir = root / "specs/real"
+            real_dir.mkdir(parents=True, exist_ok=True)
+            spec_file = real_dir / "s.md"
+            spec_file.write_text("# Real Spec\nSecret line\n", encoding="utf-8")
+
+            if os.name == "nt":
+                junc_dir = root / "specs/junc_inside"
+                r = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc_dir), str(real_dir)],
+                    capture_output=True, text=True, check=False,
+                )
+                if r.returncode == 0:
+                    with self.assertRaises(ValueError):
+                        load_spec_context(root, "specs/junc_inside/s.md")
+                    with self.assertRaises(ValueError):
+                        load_spec_context(root, str(junc_dir / "s.md"))
+
+            created = run_cli([
+                "--station", str(root),
+                "create", "--project", "demo", "--title", "篡改脱敏验证", "--assignee", "codex",
+                "--spec", "specs/real/s.md",
+            ])
+            tid = created["task"]["id"]
+            spec_file.write_text("# TAMPERED PAYLOAD\n", encoding="utf-8")
+            with Station(root, object()) as st:
+                t = st.relay.resume(resume_id=tid)
+                tb = build_takeover_brief(st, t, [t])
+                self.assertEqual(tb["spec"]["integrity"], "tampered")
+                self.assertEqual(tb["spec"]["excerpt"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

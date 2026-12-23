@@ -86,7 +86,7 @@ def run_demo() -> dict:
 
             return {
                 "ok": bool(health["ok"] and merged["state"] == "merged"),
-                "version": "1.1.0",
+                "version": "1.1.1",
                 "parent_task_id": parent["id"],
                 "plan_status": approved["plan_status"],
                 "subtask_count": len(subtasks),
@@ -118,7 +118,7 @@ def main(argv=None) -> int:
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        print("Synapse Studio v1.0.1 — 1-Minute Isolated Demo")
+        print("Synapse Studio v1.1.1 — 1-Minute Isolated Demo")
         print(f"  [1/5] Workflow template applied & approved: {summary['plan_status']} ({summary['subtask_count']} subtasks)")
         print(f"  [2/5] Verified artifact merged: task {summary['merged_task_id'][:8]} (sha256={summary['artifact_sha256'][:12]}...)")
         print(f"  [3/5] Consistent backup snapshot created: {summary['backup_name']}")

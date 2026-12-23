@@ -1,6 +1,8 @@
-"""Rich task context loader, complete takeover brief builder, and provider failover policy (v1.1.0)."""
+"""Rich task context loader, complete takeover brief builder, and provider failover policy (v1.1.1)."""
 import hashlib
+import os
 import re
+import stat
 from pathlib import Path
 
 from evidence import resolve_safe_file, revalidate_evidence
@@ -21,7 +23,7 @@ FAILOVER_ERROR_PATTERNS = re.compile(
 
 
 def load_spec_context(station_root: Path, spec_path: str, *, max_bytes: int = MAX_SPEC_EXCERPT_BYTES) -> dict:
-    """Safely resolve and read a station-internal specification file (rejects links/traversal/oversized/binary)."""
+    """Safely resolve and read a station-internal specification file (rejects links/junctions/traversal/oversized/binary)."""
     if not isinstance(spec_path, str) or not spec_path.strip():
         raise ValueError("spec_path must be a non-empty string")
     root = Path(station_root).resolve()
@@ -31,10 +33,22 @@ def load_spec_context(station_root: Path, spec_path: str, *, max_bytes: int = MA
         candidate = root / raw_in
     resolved = resolve_safe_file(str(candidate), [root])
     rel_posix = resolved.relative_to(root).as_posix()
-    st = resolved.stat()
-    if getattr(st, "st_nlink", 1) > 1:
-        raise ValueError("spec file cannot be a hardlink")
-    raw_bytes = resolved.read_bytes()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(resolved), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("spec file must be a regular local file")
+        if getattr(st, "st_nlink", 1) > 1:
+            raise ValueError("spec file cannot be a hardlink")
+        if st.st_size > MAX_SPEC_RAW_BYTES:
+            raise ValueError(f"spec file exceeds {MAX_SPEC_RAW_BYTES} bytes limit")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(MAX_SPEC_RAW_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if not raw_bytes:
         raise ValueError("spec file is empty")
     if len(raw_bytes) > MAX_SPEC_RAW_BYTES:
@@ -80,8 +94,16 @@ def validate_fallback_pools(raw) -> dict[str, list[str]]:
     return cleaned
 
 
-def is_failover_eligible(error_text: str, *, status: str | None = None, test_receipt: dict | None = None) -> bool:
-    """Return True only for transient provider outages/rate-limits/quotas/timeouts (never test or schema failures)."""
+def is_failover_eligible(
+    error_text: str,
+    *,
+    status: str | None = None,
+    test_receipt: dict | None = None,
+    process_tree_terminated: bool | None = None,
+) -> bool:
+    """Return True only for transient provider outages/rate-limits/quotas/timeouts (never test, schema, or unverified process-tree failures)."""
+    if process_tree_terminated is False:
+        return False
     if status in ("invalid_output", "cancelled"):
         return False
     if isinstance(test_receipt, dict) and test_receipt.get("exit_code", 0) != 0:
@@ -122,7 +144,12 @@ def build_takeover_brief(station, task: dict, all_tasks: list[dict]) -> dict:
         try:
             loaded = load_spec_context(station.root, spec_path)
             integrity = "verified" if (not expected_sha or loaded["spec_sha256"] == expected_sha) else "tampered"
-            spec_info = dict(loaded, expected_sha256=expected_sha, integrity=integrity)
+            spec_info = dict(
+                loaded,
+                expected_sha256=expected_sha,
+                integrity=integrity,
+                excerpt=loaded["excerpt"] if integrity == "verified" else "",
+            )
         except Exception as exc:
             spec_info = {
                 "spec_path": spec_path,

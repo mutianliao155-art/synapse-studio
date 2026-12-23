@@ -476,8 +476,12 @@ def run_cli(argv=None, env=None):
                             raise ValueError("each script turn must be an object")
                         if item.get("actor") and item["actor"] != actor:
                             continue
+                        if item.get("stance") not in ("propose", "critique", "revise", "approve"):
+                            raise ValueError(f"script turn for {actor} missing valid stance")
+                        if not isinstance(item.get("content"), str) or not item["content"].strip():
+                            raise ValueError(f"script turn for {actor} missing non-empty content")
                         return item
-                    return {"stance": "approve", "content": f"R{round_num} {actor} 确认同意当前共识方案。"}
+                    raise RuntimeError(f"roundtable interrupted: script exhausted before round {round_num} turn for {actor}")
                 adapter = st.dispatcher.resolve(actor)
                 from adapters import CLI, Mock
                 if isinstance(adapter, Mock):
@@ -490,13 +494,29 @@ def run_cli(argv=None, env=None):
                     env_payload["discussion_excerpt"] = ctx
                     env_payload["next_step"] = f"圆桌第 {round_num} 轮：请以 {actor} 身份输出方案建议、评审意见或同意结论"
                     res = adapter.send(env_payload)
-                    ar = res.get("auto_result") if isinstance(res, dict) else None
+                    if not isinstance(res, dict) or res.get("status") != "completed":
+                        reason = (res.get("auto_result") or {}).get("done") if isinstance(res, dict) else str(res)
+                        raise RuntimeError(
+                            f"roundtable interrupted: CLI adapter failed for {actor} "
+                            f"(status={res.get('status') if isinstance(res, dict) else 'invalid'}): {reason or 'no detail'}"
+                        )
+                    ar = res.get("auto_result")
                     if not isinstance(ar, dict):
-                        raise RuntimeError(f"roundtable CLI adapter returned unexpected payload for {actor}")
-                    text = str(ar.get("done") or "").strip() or f"R{round_num} {actor} 已发言"
-                    stance = ar.get("stance") if ar.get("stance") in ("propose", "critique", "revise", "approve") else ("propose" if round_num == 1 else "approve")
-                    out_turn = {"stance": stance, "content": text}
-                    if isinstance(ar.get("plan"), dict):
+                        raise RuntimeError(f"roundtable interrupted: CLI adapter returned unexpected payload for {actor}")
+                    if ar.get("outcome") == "failed":
+                        raise RuntimeError(
+                            f"roundtable interrupted: CLI adapter reported outcome=failed for {actor}: {ar.get('done', '')}"
+                        )
+                    stance = ar.get("stance")
+                    if stance not in ("propose", "critique", "revise", "approve"):
+                        raise RuntimeError(f"roundtable interrupted: CLI adapter for {actor} missing valid stance (got {stance!r})")
+                    raw_content = ar.get("content") if isinstance(ar.get("content"), str) and ar.get("content").strip() else ar.get("done")
+                    if not isinstance(raw_content, str) or not raw_content.strip():
+                        raise RuntimeError(f"roundtable interrupted: CLI adapter for {actor} returned empty content")
+                    out_turn = {"stance": stance, "content": raw_content.strip()}
+                    if "plan" in ar and ar["plan"] is not None:
+                        if not isinstance(ar["plan"], dict):
+                            raise RuntimeError(f"roundtable interrupted: CLI adapter for {actor} returned invalid plan")
                         out_turn["plan"] = ar["plan"]
                     return out_turn
                 raise ValueError(f"member {actor!r} uses non-automated adapter; pass --script or use MCP append_discussion")
