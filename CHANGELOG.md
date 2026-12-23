@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.1 (2026-12-23)
+
+### Fixed (Audit Hardening: Backup Sidecars, Zero-Write Export Staging, WAL Checkpoint Busy & Full Backup Coverage)
+- **P1 — Backup SQLite sidecar rejection (`audit.py`)**: `_check_single_backup()` now rejects any backup containing `-wal`, `-shm`, or `-journal` sidecars (including hardlinks/symlinks) before opening SQLite, preventing false-healthy reports and eliminating WAL/SHM creation inside backup directories.
+- **P2-1 — Zero-write temp staging on `exports/` swap (`audit.py`)**: `export_audit_bundle()` now stages temporary files inside the validated `station.root` instead of `exports/` and re-verifies `exports/` immediately before `os.replace()`, ensuring zero writes into a redirected junction/symlink target if `exports/` is swapped mid-export.
+- **P2-2 — WAL checkpoint busy detection (`audit.py`)**: `compact_station_ledger()` now checks the `busy` flag returned by `PRAGMA wal_checkpoint(TRUNCATE)` before and after `VACUUM`, raising `RuntimeError` instead of reporting false success when a long-lived reader transaction blocks truncation.
+- **P2-3 — Uncapped backup verification (`audit.py`)**: Removed the 20-backup cap in `station_health_check()` so every backup snapshot under `backups/` is verified and no older corrupted backup can be masked by an overall `ok=True` verdict.
+- **Tests**: Added `test_v071.py` covering all 4 fixes.
+
 ## v0.7.0 (2026-12-23)
 
 ### Added (Audit Timeline & Evidence-Chain Export, Health/Backup Self-Check & Ledger Compaction)

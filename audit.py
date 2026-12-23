@@ -13,7 +13,6 @@ from evidence import revalidate_evidence
 from station import PersistentRegistry, _open_readonly_db, check_paths, read, verify
 
 AUDIT_SCHEMA_VERSION = 1
-MAX_BACKUPS_CHECKED = 20
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -260,6 +259,16 @@ def render_audit_markdown(report: dict) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _assert_safe_exports_dir(exports_dir: Path) -> None:
+    if (
+        not exports_dir.is_dir()
+        or exports_dir.is_symlink()
+        or getattr(exports_dir, "is_junction", lambda: False)()
+        or exports_dir.resolve() != exports_dir
+    ):
+        raise ValueError("redirected or missing exports directory")
+
+
 def export_audit_bundle(
     station,
     *,
@@ -278,13 +287,7 @@ def export_audit_bundle(
         raise ValueError(f"unsupported audit format: {fmt!r} (expected markdown or json)")
 
     exports_dir = station.root / "exports"
-    if (
-        not exports_dir.is_dir()
-        or exports_dir.is_symlink()
-        or getattr(exports_dir, "is_junction", lambda: False)()
-        or exports_dir.resolve() != exports_dir
-    ):
-        raise ValueError("redirected or missing exports directory")
+    _assert_safe_exports_dir(exports_dir)
 
     report = build_audit_report(station, task_id=task_id, include_archived=include_archived)
     if fmt_norm == "markdown":
@@ -297,20 +300,19 @@ def export_audit_bundle(
     scope_tag = raw_target[:8].lower() if re.fullmatch(r"[0-9a-fA-F]{8,32}", raw_target) else "station"
     out_path = exports_dir / f"audit-{scope_tag}-{uuid4().hex[:16]}.{ext}"
 
-    f = NamedTemporaryFile(dir=exports_dir, delete=False)
+    # Stage temp file in validated station.root (never inside exports/) so a mid-export
+    # junction swap on exports/ causes ZERO writes into the redirected target.
+    _assert_safe_exports_dir(exports_dir)
+    f = NamedTemporaryFile(prefix=".audit_stage_", dir=station.root, delete=False)
     tmp = Path(f.name)
     try:
         with f:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        if (
-            exports_dir.is_symlink()
-            or getattr(exports_dir, "is_junction", lambda: False)()
-            or exports_dir.resolve() != exports_dir
-            or out_path.exists()
-        ):
-            raise ValueError("redirected exports directory or conflicting export filename")
+        _assert_safe_exports_dir(exports_dir)
+        if out_path.exists() or out_path.is_symlink():
+            raise ValueError("conflicting export filename")
         os.replace(tmp, out_path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -344,6 +346,10 @@ def _check_single_backup(folder: Path) -> dict:
             or db_file.stat().st_nlink > 1
         ):
             return {"name": name, "ok": False, "error": "redirected or hardlinked backup file"}
+        for suffix in ("-wal", "-shm", "-journal"):
+            sc = db_file.with_name(db_file.name + suffix)
+            if sc.exists() or sc.is_symlink():
+                return {"name": name, "ok": False, "error": f"unexpected sqlite sidecar in backup ({suffix})"}
         body = read(cfg)
         if body.get("version") != 1:
             return {"name": name, "ok": False, "error": "unsupported backup version"}
@@ -421,7 +427,7 @@ def station_health_check(station, *, verify_backups: bool = True) -> dict:
         entries = [p for p in backups_dir.iterdir() if p.is_dir()]
         entries.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
         backups_info["total"] = len(entries)
-        for folder in entries[:MAX_BACKUPS_CHECKED]:
+        for folder in entries:
             res = _check_single_backup(folder)
             backups_info["items"].append(res)
             backups_info["checked"] += 1
@@ -484,9 +490,13 @@ def compact_station_ledger(station, *, user_key) -> dict:
     before_bytes = db_file.stat().st_size if db_file.is_file() else 0
     if db.in_transaction:
         db.commit()
-    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    busy1 = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    if busy1:
+        raise RuntimeError("WAL checkpoint busy: active reader transaction prevents compaction; retry later")
     db.execute("VACUUM")
-    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    busy2 = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    if busy2:
+        raise RuntimeError("post-VACUUM WAL checkpoint busy: active reader transaction prevents truncation")
     integrity_ok = db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
     after_bytes = db_file.stat().st_size if db_file.is_file() else 0
 
@@ -497,5 +507,6 @@ def compact_station_ledger(station, *, user_key) -> dict:
         "before_bytes": before_bytes,
         "after_bytes": after_bytes,
         "saved_bytes": max(0, before_bytes - after_bytes),
+        "checkpoint_busy": False,
         "integrity_ok": integrity_ok,
     }
