@@ -53,7 +53,8 @@ class Relay:
         return {"state": "needs_clarification" if tasks else "not_found",
                 "candidates": [{k: t[k] for k in ("id", "project", "title")} for t in tasks]}
 
-    def submit(self, actor, project, title, *, parent_id=None, plan_key=None, depends_on=None):
+    def submit(self, actor, project, title, *, parent_id=None, plan_key=None, depends_on=None,
+               spec_path=None, spec_sha256=None, next_step=""):
         if actor not in self.members or not project.strip() or not normalized(title):
             raise ValueError("invalid request")
         project = project.strip()
@@ -64,16 +65,77 @@ class Relay:
                 return self.resume(project=project, resume_id=suffix)
             return self.resume(project=project, query=name)
         task = dict(id=uuid4().hex, project=project, title=title.strip(), coordinator=actor,
-                    state="pending", progress=0, done="", next_step="", checkpoints=[], coordinator_history=[],
+                    state="pending", progress=0, done="", next_step=str(next_step or "").strip(),
+                    checkpoints=[], coordinator_history=[],
                     evidence={"artifacts": [], "test_receipt": None}, dispatched_at=None, merge_audit=None,
                     archived=False, discussion=[], plan=None, plan_status="none", plan_sha256=None,
-                    parent_id=parent_id, plan_key=plan_key, depends_on=list(depends_on or []))
+                    parent_id=parent_id, plan_key=plan_key, depends_on=list(depends_on or []),
+                    spec_path=spec_path, spec_sha256=spec_sha256, failover_history=[])
         with self._lock:
             self.db.execute("INSERT INTO relay_tasks VALUES(?,?,?,?) ON CONFLICT(project,title_key) DO NOTHING",
                             (task["id"], project, name, json.dumps(task)))
             row = self.db.execute("SELECT body FROM relay_tasks WHERE project=? AND title_key=?",
                                   (project, name)).fetchone()
         return json.loads(row[0])
+
+    def set_spec(self, task_id, spec_path, spec_sha256):
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                t = self.resume(resume_id=task_id)
+                if "id" not in t:
+                    raise KeyError(task_id)
+                if t.get("state") == "merged" or t.get("archived"):
+                    raise ValueError("cannot attach spec to a merged or archived task")
+                t["spec_path"] = spec_path
+                t["spec_sha256"] = spec_sha256
+                self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), task_id))
+                self.db.commit()
+                return t
+            except BaseException:
+                self.db.rollback()
+                raise
+
+    def record_failover(self, task_id, from_actor, to_actor, reason, *, user_key):
+        if user_key is not self._key:
+            raise PermissionError("explicit user confirmation required")
+        if to_actor not in self.members or to_actor == from_actor:
+            raise ValueError(f"invalid failover target: {to_actor}")
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                t = self.resume(resume_id=task_id)
+                if "id" not in t:
+                    raise KeyError(task_id)
+                if t["coordinator"] != from_actor:
+                    raise ValueError(f"coordinator mismatch during failover: expected {from_actor}, got {t['coordinator']}")
+                if t.get("state") not in ("running", "paused", "authorized"):
+                    raise ValueError(f"cannot failover task in state {t.get('state')}")
+                ts = datetime.now(timezone.utc).isoformat()
+                clean_reason = str(reason or "provider failover").strip()[:400]
+                t.setdefault("failover_history", []).append({
+                    "from": from_actor,
+                    "to": to_actor,
+                    "reason": clean_reason,
+                    "time": ts,
+                })
+                t.setdefault("coordinator_history", []).append({
+                    "action": "failover",
+                    "from": from_actor,
+                    "to": to_actor,
+                    "reason": clean_reason,
+                    "time": ts,
+                })
+                t["coordinator"] = to_actor
+                t["active_dispatch"] = None
+                t["state"] = "pending" if t.get("parent_id") else "paused"
+                t["done"] = f"自动故障切换（{from_actor} -> {to_actor}）：{clean_reason}"
+                self.db.execute("UPDATE relay_tasks SET body=? WHERE id=?", (json.dumps(t), task_id))
+                self.db.commit()
+                return t
+            except BaseException:
+                self.db.rollback()
+                raise
 
     def _get_subtasks_locked(self, parent_id):
         rows = self.db.execute("SELECT body FROM relay_tasks ORDER BY rowid ASC").fetchall()
@@ -284,6 +346,9 @@ class Relay:
                             parent_id=parent_id,
                             plan_key=k,
                             depends_on=dep_ids,
+                            spec_path=t.get("spec_path"),
+                            spec_sha256=t.get("spec_sha256"),
+                            failover_history=[],
                         )
                         self.db.execute(
                             "INSERT INTO relay_tasks VALUES(?,?,?,?)",

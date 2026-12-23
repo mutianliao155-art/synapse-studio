@@ -183,6 +183,34 @@ class DagDispatcher:
         except Exception:
             pass
 
+    def _try_failover_locked(self, sub_id: str, actor: str, reason: str, *, status: str | None = None, test_receipt: dict | None = None) -> bool:
+        pools = getattr(self.station, "fallback_pools", None) or {}
+        if not pools or self.station.registry.closed:
+            return False
+        from context_pack import is_failover_eligible, select_fallback_agent
+        if not is_failover_eligible(reason, status=status, test_receipt=test_receipt):
+            return False
+        cur = self.station.relay.resume(resume_id=sub_id)
+        if "id" not in cur or cur.get("coordinator") != actor:
+            return False
+        history = cur.get("failover_history") or []
+        tried = {actor}
+        for item in history:
+            if item.get("from"):
+                tried.add(item["from"])
+            if item.get("to"):
+                tried.add(item["to"])
+        original = history[0].get("from") if history else actor
+        backup = select_fallback_agent(actor, tried, pools, self.station.registry, original_actor=original)
+        if not backup:
+            return False
+        try:
+            self.station.relay.record_failover(sub_id, actor, backup, reason, user_key=self.user_key)
+            self._notify()
+            return True
+        except Exception:
+            return False
+
     def _run_subtask(self, parent_id: str, sub_id: str, actor: str, dispatch_id: str, rec: dict, live_token=None) -> None:
         me = threading.current_thread()
         try:
@@ -196,8 +224,10 @@ class DagDispatcher:
                     self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, f"子任务成员不可用：{exc}", "启用成员或修改计划后再恢复")
                     self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 成员不可用：{exc}", rec)
                     return
-                envelope = self.station.relay.resume(resume_id=sub_id).copy()
-                envelope["dispatch_id"] = dispatch_id
+                envelope = self.station.dispatcher.enrich_envelope(
+                    self.station.relay.resume(resume_id=sub_id).copy(),
+                    dispatch_id=dispatch_id,
+                )
 
             # Execute adapter OUTSIDE self._lock so UI & read-only CLI stay responsive
             try:
@@ -209,6 +239,8 @@ class DagDispatcher:
                 with self._lock:
                     if rec["cancel"].is_set() or self.station.registry.closed:
                         self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, "父计划已中止，中断子任务", "如需执行请新建计划")
+                        return
+                    if self._try_failover_locked(sub_id, actor, str(exc), status="error"):
                         return
                     self._pause_subtask_if_running_locked(sub_id, actor, dispatch_id, f"子任务派发异常：{exc}", "核对执行器状态后再恢复计划")
                     self._trip_breaker_locked(parent_id, f"子任务 {sub_id[:8]} 派发异常：{exc}", rec)
@@ -227,6 +259,18 @@ class DagDispatcher:
                     return
                 try:
                     if isinstance(res, dict) and "auto_result" in res:
+                        ar = res.get("auto_result") or {}
+                        if (
+                            ar.get("outcome") == "failed"
+                            and self._try_failover_locked(
+                                sub_id,
+                                actor,
+                                ar.get("done", ""),
+                                status=res.get("status"),
+                                test_receipt=ar.get("test_receipt"),
+                            )
+                        ):
+                            return
                         self.station.dispatcher.finalize_dispatch(
                             sub_id, actor, cur, dispatch_id, res, user_key=self.user_key
                         )

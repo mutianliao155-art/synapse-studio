@@ -7,8 +7,10 @@ import sys
 from pathlib import Path
 
 from audit import build_audit_report, compact_station_ledger, export_audit_bundle, render_audit_markdown, station_health_check
+from context_pack import build_takeover_brief, load_spec_context
 from evidence import revalidate_evidence
 from relay import CONTINUE, normalized
+from roundtable import run_roundtable, validate_plan
 from station import Station
 from workflows import assert_workflow_target_eligible, list_workflows, render_workflow_plan
 
@@ -131,6 +133,34 @@ def run_cli(argv=None, env=None):
 
     p_compact = sub.add_parser("compact", help="Compact SQLite ledger via checkpoint + VACUUM (requires --confirm)")
     p_compact.add_argument("--confirm", action="store_true", help="Explicit human confirmation")
+
+    p_create = sub.add_parser("create", help="Create a new task with optional station-internal spec document")
+    p_create.add_argument("--project", required=True)
+    p_create.add_argument("--title", required=True)
+    p_create.add_argument("--assignee", required=True, help="Initial coordinator (must be active member)")
+    p_create.add_argument("--spec", default=None, help="Optional UTF-8 spec file path inside the station directory")
+    p_create.add_argument("--next-step", default="", help="Optional initial next step")
+
+    p_plan_set = sub.add_parser("plan-set", help="Set a custom draft DAG plan from a JSON file")
+    p_plan_set.add_argument("task_id")
+    p_plan_set.add_argument("--plan-file", required=True, help="Path to JSON file describing custom subtasks DAG")
+    p_plan_set.add_argument("--dry-run", action="store_true", help="Validate plan without modifying ledger")
+
+    p_rt = sub.add_parser("roundtable", help="Run multi-agent roundtable discussion and materialize converged draft plan")
+    p_rt.add_argument("task_id")
+    p_rt.add_argument("--participants", required=True, help="Comma-separated active agent names")
+    p_rt.add_argument("--max-rounds", type=int, default=3, help="Maximum discussion rounds (1..6)")
+    p_rt.add_argument("--script", default=None, help="Optional JSON file of scripted turns for hybrid/automated runs")
+
+    p_brief = sub.add_parser("brief", help="Build a complete read-only takeover brief (spec, discussion, subtasks, evidence)")
+    p_brief.add_argument("task_id")
+
+    p_takeover = sub.add_parser("takeover", help="Hot-takeover a task (coexists with live Studio) and emit full takeover brief")
+    p_takeover.add_argument("task_id")
+    p_takeover.add_argument("--to", dest="target", required=True, help="New coordinator (active member)")
+    p_takeover.add_argument("--reason", required=True, help="Takeover reason")
+    p_takeover.add_argument("--from", dest="actor", default=None, help="Current coordinator for handoff (omit with --confirm for recovery)")
+    p_takeover.add_argument("--confirm", action="store_true", help="Explicit human confirmation when taking over without --from")
 
     args = p.parse_args(argv)
     if args.cmd == "workflow-list":
@@ -358,6 +388,157 @@ def run_cli(argv=None, env=None):
                 action="compact",
                 **res,
                 brief=f"[compact] 任务 {res['task_count']} | {res['before_bytes']}B -> {res['after_bytes']}B (释放 {res['saved_bytes']}B) | integrity={'ok' if res['integrity_ok'] else 'FAIL'}",
+            )
+
+    if args.cmd == "brief":
+        with Station(root, object(), inspect_only=True) as st:
+            tasks = _load_tasks(st.reader)
+            hit = _resolve_by_id(tasks, args.task_id)
+            tb = build_takeover_brief(st, hit, tasks)
+            return dict(action="brief", **tb, brief=tb["brief_markdown"])
+
+    if args.cmd == "create":
+        key = object()
+        with Station(root, key, skip_reset=True) as st:
+            spec_path = None
+            spec_sha = None
+            if args.spec:
+                loaded = load_spec_context(st.root, args.spec)
+                spec_path = loaded["spec_path"]
+                spec_sha = loaded["spec_sha256"]
+            task = st.relay.submit(
+                args.assignee,
+                args.project,
+                args.title,
+                spec_path=spec_path,
+                spec_sha256=spec_sha,
+                next_step=args.next_step,
+            )
+            return dict(
+                action="create",
+                station_id=st.registry.identity,
+                task=task,
+                brief=_brief(task),
+            )
+
+    if args.cmd == "plan-set":
+        raw_plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+        if args.dry_run:
+            with Station(root, object(), inspect_only=True) as st:
+                tasks = _load_tasks(st.reader)
+                hit = _resolve_by_id(tasks, args.task_id)
+                assert_workflow_target_eligible(hit)
+                norm = validate_plan(raw_plan, active_members=set(st.registry.candidates()))
+                return dict(
+                    action="plan-set",
+                    dry_run=True,
+                    station_id=st.registry.identity,
+                    task_id=hit["id"],
+                    plan=norm,
+                    brief=f"[dry-run] 自定义计划校验通过 -> {hit['id'][:8]} ({len(norm['subtasks'])} 步)",
+                )
+        key = object()
+        with Station(root, key, skip_reset=True) as st:
+            tasks = _load_tasks(st.relay.db)
+            hit = _resolve_by_id(tasks, args.task_id)
+            assert_workflow_target_eligible(hit)
+            updated = st.relay.set_plan(hit["id"], raw_plan, status="draft")
+            return dict(
+                action="plan-set",
+                dry_run=False,
+                station_id=st.registry.identity,
+                task_id=updated["id"],
+                plan_status=updated.get("plan_status"),
+                plan_sha256=updated.get("plan_sha256"),
+                plan=updated.get("plan"),
+                brief=f"[{updated['id'][:8]}] 已写入自定义草案计划待人工批准 ({len(updated['plan']['subtasks'])} 步)",
+            )
+
+    if args.cmd == "roundtable":
+        participants = [x.strip() for x in str(args.participants).split(",") if x.strip()]
+        script_turns = None
+        if args.script:
+            script_turns = json.loads(Path(args.script).read_text(encoding="utf-8"))
+            if not isinstance(script_turns, list):
+                raise ValueError("--script JSON must be a list of turn objects")
+        key = object()
+        with Station(root, key, skip_reset=True) as st:
+            tasks = _load_tasks(st.relay.db)
+            hit = _resolve_by_id(tasks, args.task_id)
+            cursor = {"idx": 0}
+
+            def _turn_fn(task, history, round_num, actor, ctx):
+                if script_turns is not None:
+                    while cursor["idx"] < len(script_turns):
+                        item = script_turns[cursor["idx"]]
+                        cursor["idx"] += 1
+                        if not isinstance(item, dict):
+                            raise ValueError("each script turn must be an object")
+                        if item.get("actor") and item["actor"] != actor:
+                            continue
+                        return item
+                    return {"stance": "approve", "content": f"R{round_num} {actor} 确认同意当前共识方案。"}
+                adapter = st.dispatcher.resolve(actor)
+                from adapters import CLI, Mock
+                if isinstance(adapter, Mock):
+                    stance = "propose" if round_num == 1 else "approve"
+                    return {"stance": stance, "content": f"R{round_num} {actor}（mock）：针对「{task['title']}」给出方案与评审意见。"}
+                if isinstance(adapter, CLI):
+                    env_payload = st.dispatcher.enrich_envelope(task.copy())
+                    env_payload["coordinator"] = actor
+                    env_payload["roundtable_round"] = round_num
+                    env_payload["discussion_excerpt"] = ctx
+                    env_payload["next_step"] = f"圆桌第 {round_num} 轮：请以 {actor} 身份输出方案建议、评审意见或同意结论"
+                    res = adapter.send(env_payload)
+                    ar = res.get("auto_result") if isinstance(res, dict) else None
+                    if not isinstance(ar, dict):
+                        raise RuntimeError(f"roundtable CLI adapter returned unexpected payload for {actor}")
+                    text = str(ar.get("done") or "").strip() or f"R{round_num} {actor} 已发言"
+                    stance = ar.get("stance") if ar.get("stance") in ("propose", "critique", "revise", "approve") else ("propose" if round_num == 1 else "approve")
+                    out_turn = {"stance": stance, "content": text}
+                    if isinstance(ar.get("plan"), dict):
+                        out_turn["plan"] = ar["plan"]
+                    return out_turn
+                raise ValueError(f"member {actor!r} uses non-automated adapter; pass --script or use MCP append_discussion")
+
+            res = run_roundtable(hit["id"], participants, _turn_fn, st.relay, max_rounds=args.max_rounds)
+            after = st.relay.resume(resume_id=hit["id"])
+            brief = (
+                f"[{hit['id'][:8]}] 圆桌完成 {res['rounds_completed']} 轮 | "
+                f"收敛: {res['converged']} ({res['converged_by'] or 'none'}) | "
+                f"计划状态: {after.get('plan_status', 'none')}"
+            )
+            return dict(
+                action="roundtable",
+                station_id=st.registry.identity,
+                task_id=hit["id"],
+                plan_status=after.get("plan_status", "none"),
+                plan_sha256=after.get("plan_sha256"),
+                **res,
+                brief=brief,
+            )
+
+    if args.cmd == "takeover":
+        key = object()
+        with Station(root, key, skip_reset=True) as st:
+            tasks = _load_tasks(st.relay.db)
+            hit = _resolve_by_id(tasks, args.task_id)
+            if hit.get("state") == "running" or hit.get("active_dispatch"):
+                raise RuntimeError("task is actively running or has an active dispatch; pause it before takeover")
+            if args.actor:
+                updated = st.relay.change(hit["id"], args.actor, "handoff", target=args.target, reason=args.reason)
+            else:
+                if not args.confirm:
+                    raise PermissionError("explicit --confirm required for takeover without --from")
+                updated = st.relay.change(hit["id"], None, "recover", target=args.target, reason=args.reason, user_key=key)
+            all_tasks = _load_tasks(st.relay.db)
+            tb = build_takeover_brief(st, updated, all_tasks)
+            return dict(
+                action="takeover",
+                station_id=st.registry.identity,
+                task=updated,
+                takeover_brief=tb,
+                brief=tb["brief_markdown"],
             )
 
     key = object()

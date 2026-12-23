@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.0
+
+- **Rich task specifications (`context_pack.py`, `relay.py`, `adapters.py`, `examples/cli_bridge.py`)**: Tasks now support attaching station-internal UTF-8 spec documents (`spec_path` + `spec_sha256`, strictly validated against path traversal, symlinks, junctions, and hardlinks). Dispatch envelopes and `cli_bridge.py` automatically inject verified `spec_excerpt` and nonce-framed roundtable `discussion_excerpt` into external CLI prompts.
+- **Role fallback pools & automatic 429/quota/timeout failover (`station.py`, `relay.py`, `scheduler.py`)**: Added optional `fallback_pools` in `config/station.json` (e.g. `{"codex": ["claude", "gemini"]}`). When a DAG subtask hits a transient provider outage, rate limit (`429`), quota exhaustion, or timeout, `DagDispatcher` automatically records `failover_history`, reassigns to the next active backup agent, and re-schedules without tripping the breaker until the pool is exhausted (non-retryable test/schema failures still trip the breaker).
+- **Cross-entry CLI autonomy commands (`cli.py`)**: Added 5 backward-compatible subcommands coexisting with a live open Studio (`skip_reset=True`): `create` (with `--spec`), `plan-set` (custom DAG JSON with `--dry-run`), `roundtable` (CLI-triggered multi-agent discussion & consensus plan materialization), `brief` (read-only complete takeover brief), and `takeover` (live hot-handoff/recovery returning full `takeover_brief` without closing Studio).
+- **Enriched MCP takeover context (`mcp_server.py`)**: `synapse://task/{task_id}/brief` now includes a complete `takeover_brief` (verified spec excerpt, recent roundtable turns, subtask statuses, failover history, and Markdown brief) while keeping all 16 `FORBIDDEN_TOOLS` and frozen `v1.0.x` contracts untouched.
+- Added `test_v110.py` covering rich spec injection, security negative controls, 429/quota/timeout chained failover, live hot takeover alongside open Studio, CLI roundtable/custom plan materialization, and enriched MCP brief.
+
 ## v1.0.1
 
 - **Fixed P1 contract alignment (`CONTRACTS.md`, `README.md`, `README.en.md`)**: Aligned documented station config path (`config/station.json` with `agents`/`id`/`retired`/`version`), SQLite tables (`relay_tasks`, `station`), and SSE endpoint (`GET /api/events` with `?session=` or `X-Session`) with the actual implementation.

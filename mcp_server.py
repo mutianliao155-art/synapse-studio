@@ -23,7 +23,7 @@ from workflows import assert_workflow_target_eligible, list_workflows, render_wo
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "synapse-studio"
-SERVER_VERSION = "1.0.1"
+SERVER_VERSION = "1.1.0"
 
 FORBIDDEN_TOOLS = frozenset({
     "approve_plan", "authorize", "merge", "merge_strict", "abort", "abort_plan",
@@ -523,10 +523,16 @@ def _read_resource(station_dir: Path, uri: str) -> dict:
             if m_brief:
                 hit = _resolve_by_id(tasks, m_brief.group(1))
                 ev_check = revalidate_evidence(hit, allowed_roots=[st.root])
+                try:
+                    from context_pack import build_takeover_brief
+                    takeover = build_takeover_brief(st, hit, tasks)
+                except Exception as exc:
+                    takeover = {"error": str(exc)}
                 payload = {
                     "station_id": st.registry.identity,
                     "task": hit,
                     "evidence_check": ev_check,
+                    "takeover_brief": takeover,
                 }
             elif m_audit:
                 payload = build_audit_report(st, task_id=m_audit.group(1))
@@ -840,6 +846,14 @@ def _strip_surrogates(val):
 def _write_json_line(out, obj) -> None:
     safe_obj = _strip_surrogates(obj)
     text = json.dumps(safe_obj, ensure_ascii=False) + "\n"
+    buf = getattr(out, "buffer", None)
+    if buf is not None:
+        try:
+            buf.write(text.encode("utf-8"))
+            buf.flush()
+            return
+        except (ValueError, OSError):
+            pass
     try:
         out.write(text)
     except UnicodeEncodeError:

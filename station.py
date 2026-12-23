@@ -200,6 +200,8 @@ class Station:
             if expected_id is not None and body["id"] != expected_id:
                 raise ValueError("工作站身份已变化，请核实后通过打开已有工作站重新定位")
             self.registry = PersistentRegistry(body, self.config)
+            from context_pack import validate_fallback_pools
+            self.fallback_pools = validate_fallback_pools(body.get("fallback_pools"))
             if inspect_only:
                 self.reader = _open_readonly_db(db)
                 verify(self.reader, self.registry.identity)

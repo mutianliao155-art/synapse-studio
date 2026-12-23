@@ -90,7 +90,7 @@ class TestV101ContractAlignmentAndWheelLayout(unittest.TestCase):
 
             # Copy only .py modules into fake_site (no profiles/ or index.html next to modules)
             for mod in (
-                "adapters.py", "audit.py", "cli.py", "demo.py", "discovery.py",
+                "adapters.py", "audit.py", "cli.py", "context_pack.py", "demo.py", "discovery.py",
                 "evidence.py", "mcp_server.py", "registry.py", "relay.py",
                 "roundtable.py", "scheduler.py", "station.py", "studio.py", "workflows.py",
             ):

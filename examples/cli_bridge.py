@@ -37,7 +37,11 @@ def _build_prompt(envelope: dict) -> str:
         lines.append(f"Completed so far: {envelope['done']}")
     if envelope.get("next_step"):
         lines.append(f"Next step: {envelope['next_step']}")
-    lines.append("Complete the requested work and output a concise summary of what was done.")
+    if envelope.get("spec_excerpt"):
+        lines.append(f"\n--- Task Specification ({envelope.get('spec_path', 'spec')}) ---\n{envelope['spec_excerpt']}")
+    if envelope.get("discussion_excerpt"):
+        lines.append(f"\n--- Roundtable Consensus Context ---\n{envelope['discussion_excerpt']}")
+    lines.append("\nComplete the requested work and output a concise summary of what was done.")
     return "\n".join(lines)
 
 

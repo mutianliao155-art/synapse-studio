@@ -86,7 +86,7 @@ def run_demo() -> dict:
 
             return {
                 "ok": bool(health["ok"] and merged["state"] == "merged"),
-                "version": "1.0.1",
+                "version": "1.1.0",
                 "parent_task_id": parent["id"],
                 "plan_status": approved["plan_status"],
                 "subtask_count": len(subtasks),

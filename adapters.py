@@ -391,9 +391,36 @@ class Dispatcher:
             with self._live_lock:
                 if self._live_tasks.get(task_id) == auto_claim:
                     self._live_tasks[task_id] = ("prepared", dispatch_id)
-        envelope = task.copy()
-        envelope["dispatch_id"] = dispatch_id
+        envelope = self.enrich_envelope(task.copy(), dispatch_id=dispatch_id)
         return adapter, task, dispatch_id, envelope
+
+    def enrich_envelope(self, envelope, *, dispatch_id=None):
+        if dispatch_id is not None:
+            envelope["dispatch_id"] = dispatch_id
+        spec_path = envelope.get("spec_path")
+        if spec_path and self.allowed_roots:
+            try:
+                from context_pack import load_spec_context
+                loaded = load_spec_context(self.allowed_roots[0], spec_path)
+                expected_sha = envelope.get("spec_sha256")
+                if not expected_sha or loaded["spec_sha256"] == expected_sha:
+                    envelope["spec_excerpt"] = loaded["excerpt"]
+            except Exception:
+                pass
+        disc = envelope.get("discussion") or []
+        if not disc and envelope.get("parent_id"):
+            try:
+                parent = self.relay.resume(resume_id=envelope["parent_id"])
+                disc = parent.get("discussion") or []
+            except Exception:
+                disc = []
+        if disc:
+            try:
+                from roundtable import format_discussion_context
+                envelope["discussion_excerpt"] = format_discussion_context(disc[-8:], max_bytes=6144)
+            except Exception:
+                pass
+        return envelope
 
     def finalize_dispatch(self, task_id, actor, task, dispatch_id, res, *, user_key=None):
         try:

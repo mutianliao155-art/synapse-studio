@@ -1,4 +1,4 @@
-"""Tests for v1.0.1: contract freeze guards, pyproject.toml, 1-minute demo, and deterministic portable ZIP packaging."""
+"""Tests for v1.1.0: contract freeze guards, pyproject.toml, 1-minute demo, and deterministic portable ZIP packaging."""
 import hashlib
 import json
 import subprocess
@@ -20,20 +20,20 @@ ROOT = Path(__file__).resolve().parent
 
 class TestV100ContractFreezeAndPackaging(unittest.TestCase):
     def test_version_consistency_across_release_surfaces(self):
-        self.assertEqual(SERVER_VERSION, "1.0.1")
+        self.assertEqual(SERVER_VERSION, "1.1.0")
         meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "synapse-studio")
-        self.assertEqual(meta["project"]["version"], "1.0.1")
+        self.assertEqual(meta["project"]["version"], "1.1.0")
         self.assertEqual(meta["project"]["dependencies"], [])
         scripts = meta["project"]["scripts"]
         self.assertEqual(scripts["synapse-studio"], "studio:main")
         self.assertEqual(scripts["synapse-cli"], "cli:main")
         self.assertEqual(scripts["synapse-demo"], "demo:main")
 
-        self.assertIn("v1.0.1", (ROOT / "index.html").read_text(encoding="utf-8"))
-        self.assertIn("v1.0.1", (ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn("v1.0.1", (ROOT / "README.en.md").read_text(encoding="utf-8"))
-        self.assertIn("## v1.0.1", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertIn("v1.1.0", (ROOT / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("v1.1.0", (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("v1.1.0", (ROOT / "README.en.md").read_text(encoding="utf-8"))
+        self.assertIn("## v1.1.0", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
         self.assertTrue((ROOT / "CONTRACTS.md").is_file())
         self.assertIn("demo.py", FILES)
         self.assertIn("CONTRACTS.md", FILES)
@@ -95,7 +95,7 @@ class TestV100ContractFreezeAndPackaging(unittest.TestCase):
     def test_isolated_demo_runs_and_returns_healthy_summary(self):
         summary = run_demo()
         self.assertTrue(summary["ok"])
-        self.assertEqual(summary["version"], "1.0.1")
+        self.assertEqual(summary["version"], "1.1.0")
         self.assertEqual(summary["plan_status"], "approved")
         self.assertEqual(summary["subtask_count"], 3)
         self.assertTrue(summary["health"]["ok"])
@@ -108,14 +108,14 @@ class TestV100ContractFreezeAndPackaging(unittest.TestCase):
         )
         parsed = json.loads(proc.stdout)
         self.assertTrue(parsed["ok"])
-        self.assertEqual(parsed["version"], "1.0.1")
+        self.assertEqual(parsed["version"], "1.1.0")
 
     def test_portable_zip_build_is_deterministic_and_runnable(self):
         with TemporaryDirectory() as tmp:
             out1 = Path(tmp) / "build1"
             out2 = Path(tmp) / "build2"
-            r1 = build_portable_zip(out1, version="1.0.1")
-            r2 = build_portable_zip(out2, version="1.0.1")
+            r1 = build_portable_zip(out1, version="1.1.0")
+            r2 = build_portable_zip(out2, version="1.1.0")
 
             # Deterministic build: identical bytes & SHA-256 across runs
             self.assertEqual(r1["sha256"], r2["sha256"])
@@ -127,7 +127,7 @@ class TestV100ContractFreezeAndPackaging(unittest.TestCase):
             extract_dir = Path(tmp) / "extracted"
             with zipfile.ZipFile(r1["zip_path"], "r") as zf:
                 zf.extractall(extract_dir)
-            app_dir = extract_dir / "synapse-studio-v1.0.1"
+            app_dir = extract_dir / "synapse-studio-v1.1.0"
             self.assertTrue((app_dir / "Start.cmd").is_file())
             self.assertTrue((app_dir / "CONTRACTS.md").is_file())
             self.assertTrue((app_dir / "pyproject.toml").is_file())

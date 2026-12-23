@@ -1,11 +1,11 @@
 # Synapse Studio v1.x Public Contracts
 
-This document freezes the public interfaces of **Synapse Studio `v1.x`** (current release: `v1.0.1`). Within the `1.x` release line, breaking changes to these contracts are prohibited; additive fields/endpoints remain backward-compatible.
+This document freezes the public interfaces of **Synapse Studio `v1.x`** (current release: `v1.1.0`). Within the `1.x` release line, breaking changes to these contracts are prohibited; additive fields/endpoints remain backward-compatible.
 
 ## 1. Storage & Ledger Contract (`config/station.json` + SQLite)
 
 - **Station root layout**:
-  - `config/station.json` (`version: 1`, `id`, `agents`, `retired`)
+  - `config/station.json` (`version: 1`, `id`, `agents`, `retired`; optional `fallback_pools` mapping agent names to ordered backup lists since `v1.1.0`)
   - `data/tasks.sqlite` (SQLite WAL mode, tables `relay_tasks` and `station`)
   - `data/lock.sqlite` (exclusive write-lock sentinel held by active mutating sessions)
   - `data/deliveries/` (in-station delivery envelopes & verified artifacts)
@@ -23,6 +23,7 @@ This document freezes the public interfaces of **Synapse Studio `v1.x`** (curren
   - Workflows: `workflow-apply` (supports `--dry-run`; writes draft plan only, never auto-dispatches or resets running tasks)
   - Audit & maintenance: `audit-export` (`--format markdown|json`), `compact` (requires `--confirm`, blocks on running tasks or busy WAL checkpoint)
   - Relay writes: `handoff`, `recover` (requires `--confirm`)
+  - Additive `v1.1.0` cross-entry commands (coexist with live Studio): `create` (`--spec`), `plan-set` (`--plan-file`, `--dry-run`), `roundtable` (`--participants`, `--script`), `brief` (read-only complete takeover brief), `takeover` (live hot-takeover emitting full takeover brief)
 - **Output & error contract**:
   - Default `stdout`: JSON (except `mcp-server` which serves Stdio JSON-RPC 2.0).
   - With `--brief`: commands that supply a human-readable `brief` (or `list` task rows) print compact text; commands without a text brief (`mcp-config`, `mcp-install`, or unmatched `resume`) fall back to JSON on `stdout`.
