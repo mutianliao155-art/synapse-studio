@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.2
+
+- **Fixed P2-1 final publish TOCTOU race in `export_audit_bundle()`**: Added `_pin_exports_dir()` to bind the verified `exports/` directory identity directly to the `os.replace()` publish step (Windows: `CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and no `FILE_SHARE_DELETE` + `GetFileInformationByHandle` / `GetFinalPathNameByHandleW` verification; POSIX: `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` + `os.replace(..., dst_dir_fd=dir_fd)`), closing the post-check publish race window.
+- Added `test_v072.py` regression tests covering pre-`os.replace` swap attempts and redirected `exports/` handle rejection.
+
 ## v0.7.1 (2026-12-23)
 
 ### Fixed (Audit Hardening: Backup Sidecars, Zero-Write Export Staging, WAL Checkpoint Busy & Full Backup Coverage)

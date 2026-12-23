@@ -3,7 +3,8 @@ import hashlib
 import json
 import os
 import re
-from contextlib import closing
+import sys
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -269,6 +270,130 @@ def _assert_safe_exports_dir(exports_dir: Path) -> None:
         raise ValueError("redirected or missing exports directory")
 
 
+@contextmanager
+def _pin_exports_dir(exports_dir: Path):
+    """Bind the verified exports directory identity to the publish step (no TOCTOU).
+
+    - Windows: opens a directory handle with FILE_FLAG_OPEN_REPARSE_POINT and
+      FILE_SHARE_READ | FILE_SHARE_WRITE (omitting FILE_SHARE_DELETE), verifies
+      the opened handle's attributes (directory, non-reparse) and final path,
+      and holds the handle across publish so the OS kernel blocks any concurrent
+      delete, rename, or junction swap on exports_dir.
+    - POSIX: opens exports_dir with O_RDONLY | O_DIRECTORY | O_NOFOLLOW, verifies
+      canonical identity, and yields dir_fd so os.replace(..., dst_dir_fd=dir_fd)
+      publishes atomically into the verified inode rather than re-walking path.
+    """
+    if sys.platform == "win32":
+        import ctypes
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE,
+        ]
+        k32.CreateFileW.restype = wt.HANDLE
+        k32.GetFileInformationByHandle.argtypes = [wt.HANDLE, wt.LPVOID]
+        k32.GetFileInformationByHandle.restype = wt.BOOL
+        k32.GetFinalPathNameByHandleW.argtypes = [wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD]
+        k32.GetFinalPathNameByHandleW.restype = wt.DWORD
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        class _ByHandleFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwFileAttributes", wt.DWORD),
+                ("ftCreationTime", wt.FILETIME),
+                ("ftLastAccessTime", wt.FILETIME),
+                ("ftLastWriteTime", wt.FILETIME),
+                ("dwVolumeSerialNumber", wt.DWORD),
+                ("nFileSizeHigh", wt.DWORD),
+                ("nFileSizeLow", wt.DWORD),
+                ("nNumberOfLinks", wt.DWORD),
+                ("nFileIndexHigh", wt.DWORD),
+                ("nFileIndexLow", wt.DWORD),
+            ]
+
+        FILE_LIST_DIRECTORY = 0x0001
+        FILE_SHARE_READ = 0x00000001
+        FILE_SHARE_WRITE = 0x00000002
+        OPEN_EXISTING = 3
+        FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+        FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+        FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+        FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+        INVALID_HANDLE_VALUE = wt.HANDLE(-1).value
+
+        handle = k32.CreateFileW(
+            str(exports_dir),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,  # intentionally omit FILE_SHARE_DELETE
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            raise ValueError("redirected or missing exports directory")
+        try:
+            info = _ByHandleFileInfo()
+            if not k32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+                raise ValueError("unable to verify exports directory handle")
+            attrs = info.dwFileAttributes
+            if not (attrs & FILE_ATTRIBUTE_DIRECTORY) or (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("redirected or non-directory exports path")
+            buf_size = 512
+            while True:
+                buf = ctypes.create_unicode_buffer(buf_size)
+                n = k32.GetFinalPathNameByHandleW(handle, buf, buf_size, 0)
+                if n == 0:
+                    raise ValueError("unable to resolve exports directory handle path")
+                if n < buf_size:
+                    final_path = buf.value
+                    break
+                buf_size = n + 1
+            if final_path.startswith("\\\\?\\UNC\\"):
+                final_path = "\\\\" + final_path[8:]
+            elif final_path.startswith("\\\\?\\"):
+                final_path = final_path[4:]
+            if os.path.normcase(final_path.rstrip("\\")) != os.path.normcase(str(exports_dir).rstrip("\\")):
+                raise ValueError("redirected exports directory")
+            yield None
+        finally:
+            k32.CloseHandle(handle)
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dir_fd = os.open(str(exports_dir), flags)
+        except OSError as exc:
+            raise ValueError("redirected or missing exports directory") from exc
+        try:
+            if exports_dir.resolve() != exports_dir:
+                raise ValueError("redirected exports directory")
+            st_fd = os.fstat(dir_fd)
+            st_path = os.lstat(exports_dir)
+            if not os.path.samestat(st_fd, st_path):
+                raise ValueError("redirected exports directory")
+            yield dir_fd
+        finally:
+            os.close(dir_fd)
+
+
+def _publish_staged_file_win(tmp: Path, out_path: Path) -> None:
+    """Atomically publish staged file on Windows without overwriting an existing target."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.MoveFileExW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, wt.DWORD]
+    k32.MoveFileExW.restype = wt.BOOL
+    # dwFlags=0 omits MOVEFILE_REPLACE_EXISTING -> atomic fail-closed if out_path exists
+    if not k32.MoveFileExW(str(tmp), str(out_path), 0):
+        err = ctypes.get_last_error()
+        if err in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+            raise ValueError("conflicting export filename")
+        raise ctypes.WinError(err)
+
+
 def export_audit_bundle(
     station,
     *,
@@ -298,24 +423,58 @@ def export_audit_bundle(
     payload = content.encode("utf-8")
     raw_target = report.get("target_task_id") or ""
     scope_tag = raw_target[:8].lower() if re.fullmatch(r"[0-9a-fA-F]{8,32}", raw_target) else "station"
-    out_path = exports_dir / f"audit-{scope_tag}-{uuid4().hex[:16]}.{ext}"
+    out_name = f"audit-{scope_tag}-{uuid4().hex[:16]}.{ext}"
+    out_path = exports_dir / out_name
 
-    # Stage temp file in validated station.root (never inside exports/) so a mid-export
-    # junction swap on exports/ causes ZERO writes into the redirected target.
-    _assert_safe_exports_dir(exports_dir)
-    f = NamedTemporaryFile(prefix=".audit_stage_", dir=station.root, delete=False)
-    tmp = Path(f.name)
-    try:
-        with f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        _assert_safe_exports_dir(exports_dir)
-        if out_path.exists() or out_path.is_symlink():
-            raise ValueError("conflicting export filename")
-        os.replace(tmp, out_path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    # Pin verified exports_dir identity (Windows no-delete handle / POSIX dir_fd) across
+    # staging and publish so exports/ cannot be swapped to a junction/symlink before publish.
+    with _pin_exports_dir(exports_dir) as dst_dir_fd:
+        if dst_dir_fd is not None:
+            # POSIX: stage and publish entirely via dir_fd (zero path re-traversal; atomic no-overwrite via os.link)
+            tmp_name = f".audit_stage_{uuid4().hex[:16]}"
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            tmp_created = False
+            try:
+                fd = os.open(tmp_name, open_flags, 0o600, dir_fd=dst_dir_fd)
+                tmp_created = True
+                try:
+                    view = memoryview(payload)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(fd, view[written:])
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if not os.path.samestat(os.fstat(dst_dir_fd), os.lstat(exports_dir)):
+                    raise ValueError("redirected exports directory")
+                try:
+                    os.link(
+                        tmp_name,
+                        out_name,
+                        src_dir_fd=dst_dir_fd,
+                        dst_dir_fd=dst_dir_fd,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError as exc:
+                    raise ValueError("conflicting export filename") from exc
+            finally:
+                if tmp_created:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dst_dir_fd)
+                    except FileNotFoundError:
+                        pass
+        else:
+            # Windows: exports_dir (and its ancestors) are kernel-pinned by the open no-delete handle
+            f = NamedTemporaryFile(prefix=".audit_stage_", dir=station.root, delete=False)
+            tmp = Path(f.name)
+            try:
+                with f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                _publish_staged_file_win(tmp, out_path)
+            finally:
+                tmp.unlink(missing_ok=True)
 
     return {
         "path": str(out_path),
