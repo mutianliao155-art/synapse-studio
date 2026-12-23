@@ -92,7 +92,7 @@ class TestV101ContractAlignmentAndWheelLayout(unittest.TestCase):
             for mod in (
                 "adapters.py", "audit.py", "cli.py", "context_pack.py", "demo.py", "discovery.py",
                 "evidence.py", "mcp_server.py", "registry.py", "relay.py",
-                "roundtable.py", "scheduler.py", "station.py", "studio.py", "workflows.py",
+                "roundtable.py", "scheduler.py", "station.py", "stream_ledger.py", "studio.py", "workflows.py", "worktree.py",
             ):
                 shutil.copyfile(ROOT / mod, fake_site / mod)
 

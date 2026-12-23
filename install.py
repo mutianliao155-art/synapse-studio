@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-FILES = ("audit.py","cli.py","context_pack.py","demo.py","mcp_server.py","workflows.py","worktree.py","discovery.py","discover.js","evidence.py","roundtable.py","scheduler.py","studio.py","station.py","registry.py","relay.py","adapters.py","index.html",
+FILES = ("audit.py","cli.py","context_pack.py","demo.py","mcp_server.py","workflows.py","worktree.py","stream_ledger.py","discovery.py","discover.js","evidence.py","roundtable.py","scheduler.py","studio.py","station.py","registry.py","relay.py","adapters.py","index.html",
          "logo.svg","studio.css","studio.js","Start.cmd","README.md","README.en.md","CONTRACTS.md","LICENSE",".gitignore")
 
 

@@ -171,6 +171,29 @@ def run_cli(argv=None, env=None):
     p_wt_create.add_argument("--task", required=True, help="Parent task ID/token")
     p_wt_create.add_argument("--subtask", required=True, help="Subtask ID/token")
     p_wt_create.add_argument("--base", default="HEAD", help="Base Git ref (default HEAD)")
+    p_wt_create.add_argument("--autonomy", choices=("L1", "L2", "L3"), default="L2",
+                             help="Autonomy level (L1 read-only forbids creating writable worktree)")
+
+    p_wt_arch = sub.add_parser("worktree-archive-remove", help="Archive dirty/unmerged worktree to verified .patch then remove")
+    p_wt_arch.add_argument("--repo", required=True, help="Target Git repository directory")
+    p_wt_arch.add_argument("--task", required=True, help="Parent task ID/token")
+    p_wt_arch.add_argument("--subtask", required=True, help="Subtask ID/token")
+    p_wt_arch.add_argument("--archive-dir", required=True, help="Directory to store verified .patch and .sha256")
+    p_wt_arch.add_argument("--base", default="HEAD", help="Base Git ref (default HEAD)")
+    p_wt_arch.add_argument("--delete-branch", action="store_true", help="Delete subtask branch after removing worktree")
+
+    p_st_ev = sub.add_parser("stream-events", help="Read unified JSONL discussion stream events for a task (read-only)")
+    p_st_ev.add_argument("task_id")
+    p_st_ev.add_argument("--limit", type=int, default=200)
+
+    p_st_app = sub.add_parser("stream-append", help="Append one event to the task JSONL discussion stream")
+    p_st_app.add_argument("task_id")
+    p_st_app.add_argument("--agent", required=True)
+    p_st_app.add_argument("--kind", required=True, choices=("message", "dispatch", "gate", "diff_card", "need_input"))
+    p_st_app.add_argument("--status", required=True, choices=("queued", "running", "done", "failed", "waiting_approval"))
+    p_st_app.add_argument("--title", required=True)
+    p_st_app.add_argument("--summary", default="")
+    p_st_app.add_argument("--gate-result", default=None)
 
     p_wt_merge = sub.add_parser("worktree-merge", help="Safely merge a subtask worktree branch with --no-ff (auto-abort on conflict)")
     p_wt_merge.add_argument("--repo", required=True, help="Target Git repository directory")
@@ -194,9 +217,26 @@ def run_cli(argv=None, env=None):
         lines = [f"{w.get('branch', '(detached)')} -> {w.get('path', '')}" for w in wts]
         return {"action": "worktree-list", "count": len(wts), "worktrees": wts, "brief": "\n".join(lines) or "(none)"}
     if args.cmd == "worktree-create":
-        from worktree import create_subtask_worktree
-        res = create_subtask_worktree(args.repo, args.task, args.subtask, base_ref=args.base)
-        return {"action": "worktree-create", **res, "brief": f"[{res['status']}] {res['branch']} -> {res['worktree_path']}"}
+        from stream_ledger import create_worktree_with_autonomy
+        res = create_worktree_with_autonomy(
+            args.repo,
+            args.task,
+            args.subtask,
+            autonomy=args.autonomy,
+            base_ref=args.base,
+        )
+        return {"action": "worktree-create", **res, "brief": f"[{res['status']} {res['autonomy']}] {res['branch']} -> {res['worktree_path']}"}
+    if args.cmd == "worktree-archive-remove":
+        from stream_ledger import archive_remove_worktree
+        res = archive_remove_worktree(
+            args.repo,
+            args.task,
+            args.subtask,
+            archive_dir=args.archive_dir,
+            base_ref=args.base,
+            delete_branch=bool(args.delete_branch),
+        )
+        return {"action": "worktree-archive-remove", **res, "brief": f"[archived_removed] {res['branch']} patch={res['patch_path'] or '(clean)'}"}
     if args.cmd == "worktree-merge":
         from worktree import integrate_subtask_worktree
         res = integrate_subtask_worktree(
@@ -247,6 +287,23 @@ def run_cli(argv=None, env=None):
     if not args.station or not str(args.station).strip():
         raise ValueError("station directory required (--station or SYNAPSE_STATION_DIR)")
     root = Path(args.station)
+    if args.cmd == "stream-events":
+        from stream_ledger import read_events, stream_dir_for_station
+        res = read_events(stream_dir_for_station(root), args.task_id, limit=args.limit)
+        return {"action": "stream-events", **res, "brief": f"[{res['task_id']}] {len(res['events'])} events (corrupt={res['corrupt_lines']})"}
+    if args.cmd == "stream-append":
+        from stream_ledger import append_event, stream_dir_for_station
+        ev = append_event(
+            stream_dir_for_station(root),
+            task_id=args.task_id,
+            agent=args.agent,
+            kind=args.kind,
+            status=args.status,
+            title=args.title,
+            summary=args.summary,
+            gate_result=args.gate_result,
+        )
+        return {"action": "stream-append", "event": ev, "brief": f"[{ev['task_id']}] {ev['agent']}/{ev['kind']} {ev['status']}"}
     if args.cmd == "mcp-server":
         from mcp_server import serve_stdio
         return {"_mcp_served": True, "exit_code": serve_stdio(root)}
